@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using System.Linq;
 using System.Threading.Tasks;
 using Avalonia.Media;
@@ -7,6 +8,8 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using OpenPdfStudio.Models;
 using OpenPdfStudio.Services;
+using OpenPdfStudio.Services.Convert;
+using OpenPdfStudio.Services.Pdf.Text;
 
 namespace OpenPdfStudio.ViewModels;
 
@@ -31,21 +34,29 @@ public partial class FormatPanelViewModel : ObservableObject
     public static readonly double[] LineSpacings = [1, 1.15, 1.5, 2];
 
     private readonly DocumentViewModel _document;
+    private readonly IReadOnlyList<string> _installedFonts = SystemFontCatalog.Families();
     private bool _suppress;
 
     public FormatPanelViewModel(DocumentViewModel document)
     {
         _document = document;
         Icons = Enum.GetValues<NoteIcon>();
+        PageFonts = new ObservableCollection<string>(_installedFonts);
+        Sizes = new ObservableCollection<double>(FontSizes);
         Sync();
     }
 
     public IReadOnlyList<NoteIcon> Icons { get; }
     public IReadOnlyList<Color> Swatches => Palette;
     public IReadOnlyList<AnnotationFont> Fonts { get; } = Enum.GetValues<AnnotationFont>();
-    public IReadOnlyList<double> Sizes => FontSizes;
+    /// <summary>Installed faces plus the current PDF family when it is not installed.</summary>
+    public ObservableCollection<string> PageFonts { get; }
+    /// <summary>Preset sizes plus the current PDF size when it is not in the list.</summary>
+    public ObservableCollection<double> Sizes { get; }
     public IReadOnlyList<double> Widths => BorderWidths;
     public IReadOnlyList<double> Spacings => LineSpacings;
+    /// <summary>True while <see cref="Sync"/> is pushing values into the panel (ignore selection events).</summary>
+    public bool IsSyncing => _suppress;
 
     [ObservableProperty] private FormatFocus _focus = FormatFocus.All;
     [ObservableProperty] private bool _showNoteStyle;
@@ -53,6 +64,12 @@ public partial class FormatPanelViewModel : ObservableObject
     [ObservableProperty] private bool _showMarkupStyle;
     [ObservableProperty] private bool _showBorderFill;
     [ObservableProperty] private bool _showArrange;
+    [ObservableProperty] private bool _showFontChoice = true;
+    [ObservableProperty] private bool _showPageFontChoice;
+    [ObservableProperty] private bool _showTextExtras = true;
+    /// <summary>Strikethrough is for annotation text only — hidden while editing page text (Foxit-style).</summary>
+    [ObservableProperty] private bool _showStrikethrough = true;
+    [ObservableProperty] private string? _pageFont;
     [ObservableProperty] private bool _canPageCenter;
     [ObservableProperty] private bool _canAlign;
     [ObservableProperty] private bool _canDistribute;
@@ -79,12 +96,20 @@ public partial class FormatPanelViewModel : ObservableObject
     public bool IsAlignCenter => Align == AnnotationTextAlign.Center;
     public bool IsAlignRight => Align == AnnotationTextAlign.Right;
 
-    public FontFamily PreviewFontFamily => Font switch
+    public FontFamily PreviewFontFamily
     {
-        AnnotationFont.Times => new FontFamily("Times New Roman, Times, serif"),
-        AnnotationFont.Courier => new FontFamily("Courier New, Courier, monospace"),
-        _ => new FontFamily("Arial, Helvetica, sans-serif")
-    };
+        get
+        {
+            if (_document.IsEditingPageText && !string.IsNullOrWhiteSpace(PageFont))
+                return new FontFamily(PageFont);
+            return Font switch
+            {
+                AnnotationFont.Times => new FontFamily("Times New Roman, Times, serif"),
+                AnnotationFont.Courier => new FontFamily("Courier New, Courier, monospace"),
+                _ => new FontFamily("Arial, Helvetica, sans-serif")
+            };
+        }
+    }
 
     public FontWeight PreviewWeight => Bold ? FontWeight.Bold : FontWeight.Normal;
     public FontStyle PreviewStyle => Italic ? FontStyle.Italic : FontStyle.Normal;
@@ -105,7 +130,13 @@ public partial class FormatPanelViewModel : ObservableObject
 
     public string PreviewText => ShowNoteStyle ? "Note" : "The quick brown fox";
     public string? PreviewIcon => ShowNoteStyle ? NoteIcons.Combined(Icon) : null;
-    public IBrush PreviewFill => new SolidColorBrush(ShowNoteStyle || ShowMarkupStyle || !ShowTextStyle ? Color : FillColor);
+    /// <summary>Foxit-style white card for text preview; note/markup keep the tool colour.</summary>
+    public IBrush PreviewFill => new SolidColorBrush(
+        ShowTextStyle && !ShowNoteStyle
+            ? Colors.White
+            : ShowNoteStyle || ShowMarkupStyle
+                ? Color
+                : FillColor);
     public IBrush PreviewTextBrush => new SolidColorBrush(ShowNoteStyle ? Darken(Color) : TextColor);
 
     public void Sync()
@@ -113,6 +144,50 @@ public partial class FormatPanelViewModel : ObservableObject
         _suppress = true;
         try
         {
+            if (_document.IsEditingPageText)
+            {
+                Title = "Text";
+                ShowNoteStyle = false;
+                ShowTextStyle = true;
+                ShowMarkupStyle = false;
+                ShowBorderFill = false;
+                ShowArrange = false;
+                ShowFontChoice = false;
+                ShowPageFontChoice = true;
+                ShowTextExtras = true;
+                ShowStrikethrough = false;
+                CanPageCenter = false;
+                CanAlign = false;
+                CanDistribute = false;
+                if (_document.PageTextStyle is { } pageStyle)
+                {
+                    EnsureSizeListed(pageStyle.FontSize);
+                    FontSize = pageStyle.FontSize;
+                    TextColor = Color.FromRgb((byte)((pageStyle.Color >> 16) & 255), (byte)((pageStyle.Color >> 8) & 255), (byte)(pageStyle.Color & 255));
+                    Bold = pageStyle.Bold;
+                    Italic = pageStyle.Italic;
+                    Underline = pageStyle.Underline;
+                    Strikethrough = false;
+                    var face = MatchPageFont(PdfFlowLayout.DisplayFontName(pageStyle.FontName, pageStyle.Kind));
+                    EnsurePageFontListed(face);
+                    PageFont = face;
+                }
+
+                Align = _document.PageTextAlignment switch
+                {
+                    PdfFlowAlignment.Center => AnnotationTextAlign.Center,
+                    PdfFlowAlignment.Right => AnnotationTextAlign.Right,
+                    _ => AnnotationTextAlign.Left
+                };
+                LineSpacing = _document.PageTextLineSpacing;
+                RaisePreview();
+                return;
+            }
+
+            ShowFontChoice = true;
+            ShowPageFontChoice = false;
+            ShowTextExtras = true;
+            ShowStrikethrough = true;
             var selected = _document.SelectedAnnotations;
             ShowArrange = selected.Count > 0 && Focus == FormatFocus.All;
             CanPageCenter = selected.Count == 1;
@@ -130,10 +205,11 @@ public partial class FormatPanelViewModel : ObservableObject
             var texty = kind is AnnotationKind.Typewriter or AnnotationKind.Textbox or AnnotationKind.Note;
             var markup = kind is AnnotationKind.Highlight or AnnotationKind.Underline
                          or AnnotationKind.StrikeOut or AnnotationKind.Squiggly;
+            var shape = kind is { } sk && sk.IsShape();
             ShowNoteStyle = note && Focus != FormatFocus.Text;
             ShowTextStyle = texty && Focus != FormatFocus.NoteStyle;
-            ShowMarkupStyle = markup && Focus != FormatFocus.Text && Focus != FormatFocus.NoteStyle;
-            ShowBorderFill = kind is AnnotationKind.Typewriter or AnnotationKind.Textbox
+            ShowMarkupStyle = (markup || shape) && Focus != FormatFocus.Text && Focus != FormatFocus.NoteStyle;
+            ShowBorderFill = (kind is AnnotationKind.Typewriter or AnnotationKind.Textbox || shape)
                              && Focus == FormatFocus.All;
             if (Focus != FormatFocus.All)
                 ShowArrange = false;
@@ -177,7 +253,12 @@ public partial class FormatPanelViewModel : ObservableObject
     private void SetColor(Color color)
     {
         if (ShowNoteStyle || !ShowTextStyle)
-            Patch(s => s with { Color = color });
+        {
+            var shape = (_document.SelectedAnnotations.Count == 1 && _document.SelectedAnnotations[0].Model.IsShape)
+                        || _document.AnnotationTool.IsShape()
+                        || _document.AnnotationTool.IsInk();
+            Patch(s => shape ? s with { Color = color, BorderColor = color } : s with { Color = color });
+        }
         else
             Patch(s => s with { TextColor = color });
     }
@@ -186,7 +267,16 @@ public partial class FormatPanelViewModel : ObservableObject
     private void SetNoteColor(Color color) => Patch(s => s with { Color = color });
 
     [RelayCommand]
-    private void SetTextColor(Color color) => Patch(s => s with { TextColor = color });
+    private void SetTextColor(Color color)
+    {
+        if (_document.IsEditingPageText)
+        {
+            _document.RestylePageText(color: (color.R << 16) | (color.G << 8) | color.B);
+            return;
+        }
+
+        Patch(s => s with { TextColor = color });
+    }
 
     [RelayCommand]
     private void SetBorderColor(Color color) => Patch(s => s with { BorderColor = color });
@@ -201,28 +291,118 @@ public partial class FormatPanelViewModel : ObservableObject
     private void SetFont(AnnotationFont font) => Patch(s => s with { Font = font });
 
     [RelayCommand]
-    private void SetFontSize(double size) => Patch(s => s with { FontSize = size });
+    private void SetPageFont(string font)
+    {
+        if (string.IsNullOrWhiteSpace(font) || !_document.IsEditingPageText)
+            return;
+        PageFont = font;
+        // Sync / combo echo must not restyle: only a real family change rewrites the run.
+        if (string.Equals(font, "Embedded", StringComparison.OrdinalIgnoreCase)
+            || (_document.PageTextStyle is { } style
+                && string.Equals(font, style.FontName, StringComparison.OrdinalIgnoreCase)))
+        {
+            RaisePreview();
+            return;
+        }
+
+        _document.RestylePageText(fontFamily: font);
+        RaisePreview();
+    }
+
+    [RelayCommand]
+    private void SetFontSize(double size)
+    {
+        if (_document.IsEditingPageText)
+        {
+            _document.RestylePageText(size: size);
+            return;
+        }
+
+        Patch(s => s with { FontSize = size });
+    }
 
     [RelayCommand]
     private void SetBorderWidth(double width) => Patch(s => s with { BorderWidth = width });
 
     [RelayCommand]
-    private void SetLineSpacing(double spacing) => Patch(s => s with { LineSpacing = spacing });
+    private void SetLineSpacing(double spacing)
+    {
+        if (_document.IsEditingPageText)
+        {
+            _document.SetPageTextLineSpacing(spacing);
+            return;
+        }
+
+        Patch(s => s with { LineSpacing = spacing });
+    }
 
     [RelayCommand]
-    private void SetAlign(AnnotationTextAlign align) => Patch(s => s with { Align = align });
+    private void SetAlign(AnnotationTextAlign align)
+    {
+        if (_document.IsEditingPageText)
+        {
+            var flow = align switch
+            {
+                AnnotationTextAlign.Center => PdfFlowAlignment.Center,
+                AnnotationTextAlign.Right => PdfFlowAlignment.Right,
+                _ => PdfFlowAlignment.Left
+            };
+            _document.SetPageTextAlignment(flow);
+            Align = align;
+            RaisePreview();
+            return;
+        }
+
+        Patch(s => s with { Align = align });
+    }
 
     [RelayCommand]
-    private void ToggleBold() => Patch(s => s with { Bold = !s.Bold });
+    private void ToggleBold()
+    {
+        if (_document.IsEditingPageText)
+        {
+            _document.RestylePageText(bold: !Bold);
+            return;
+        }
+
+        Patch(s => s with { Bold = !s.Bold });
+    }
 
     [RelayCommand]
-    private void ToggleItalic() => Patch(s => s with { Italic = !s.Italic });
+    private void ToggleItalic()
+    {
+        if (_document.IsEditingPageText)
+        {
+            _document.RestylePageText(italic: !Italic);
+            return;
+        }
+
+        Patch(s => s with { Italic = !s.Italic });
+    }
 
     [RelayCommand]
-    private void ToggleUnderline() => Patch(s => s with { Underline = !s.Underline });
+    private void ToggleUnderline()
+    {
+        if (_document.IsEditingPageText)
+        {
+            _document.RestylePageText(underline: !Underline);
+            return;
+        }
+
+        Patch(s => s with { Underline = !s.Underline });
+    }
 
     [RelayCommand]
-    private void ToggleStrikethrough() => Patch(s => s with { Strikethrough = !s.Strikethrough });
+    private void ToggleStrikethrough()
+    {
+        if (_document.IsEditingPageText)
+        {
+            _document.RestylePageText(strikethrough: !Strikethrough);
+            return;
+        }
+
+        Patch(s => s with { Strikethrough = !s.Strikethrough });
+    }
 
     [RelayCommand]
     private void ToggleFill() => Patch(s => s with { FillColor = s.FillColor is null ? Color.FromRgb(255, 255, 255) : null });
@@ -244,14 +424,71 @@ public partial class FormatPanelViewModel : ObservableObject
 
     partial void OnFontSizeChanged(double value)
     {
-        if (!_suppress)
-            Patch(s => s with { FontSize = value });
+        if (_suppress)
+            return;
+        if (_document.IsEditingPageText)
+        {
+            _document.RestylePageText(size: value);
+            return;
+        }
+
+        Patch(s => s with { FontSize = value });
     }
 
     partial void OnLineSpacingChanged(double value)
     {
-        if (!_suppress)
-            Patch(s => s with { LineSpacing = value });
+        if (_suppress)
+            return;
+        if (_document.IsEditingPageText)
+        {
+            _document.SetPageTextLineSpacing(value);
+            return;
+        }
+
+        Patch(s => s with { LineSpacing = value });
+    }
+
+    private string MatchPageFont(string name)
+    {
+        var cleaned = string.IsNullOrWhiteSpace(name) ? "Arial" : name.Trim();
+        if (string.Equals(cleaned, "Embedded", StringComparison.OrdinalIgnoreCase))
+            cleaned = "Arial";
+        foreach (var family in _installedFonts)
+        {
+            if (string.Equals(family, cleaned, StringComparison.OrdinalIgnoreCase))
+                return family;
+        }
+
+        return cleaned;
+    }
+
+    private void EnsurePageFontListed(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+            return;
+        foreach (var family in PageFonts)
+        {
+            if (string.Equals(family, name, StringComparison.OrdinalIgnoreCase))
+                return;
+        }
+
+        PageFonts.Insert(0, name);
+    }
+
+    private void EnsureSizeListed(double size)
+    {
+        if (size <= 0)
+            return;
+        foreach (var existing in Sizes)
+        {
+            if (Math.Abs(existing - size) < 0.01)
+                return;
+        }
+
+        var insertAt = 0;
+        while (insertAt < Sizes.Count && Sizes[insertAt] < size)
+            insertAt++;
+        Sizes.Insert(insertAt, size);
     }
 
     partial void OnBorderWidthChanged(double value)

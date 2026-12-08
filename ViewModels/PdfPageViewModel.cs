@@ -5,6 +5,7 @@ using Avalonia;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using CommunityToolkit.Mvvm.ComponentModel;
+using OpenPdfStudio.Models;
 using OpenPdfStudio.Services.Pdf;
 
 namespace OpenPdfStudio.ViewModels;
@@ -42,6 +43,9 @@ public partial class PdfPageViewModel : ObservableObject, ICachedPageBitmap
     [ObservableProperty] private IReadOnlyList<Rect>? _diffMatchRects;
     [ObservableProperty] private ITransform? _pageTransform;
     [ObservableProperty] private Rect? _draftRect;
+    [ObservableProperty] private IReadOnlyList<Point>? _draftPoints;
+    [ObservableProperty] private AnnotationKind? _draftKind;
+    [ObservableProperty] private PageTextVisual? _textEdit;
 
     public ObservableCollection<AnnotationViewModel> Annotations { get; } = new();
     public bool AnnotationsLoaded { get; set; }

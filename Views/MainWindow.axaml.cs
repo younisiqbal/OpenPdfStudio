@@ -13,6 +13,7 @@ using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
+using OpenPdfStudio.Services;
 using OpenPdfStudio.Services.Pdf;
 using OpenPdfStudio.Services.Printing;
 using OpenPdfStudio.ViewModels;
@@ -42,7 +43,23 @@ public partial class MainWindow : Window
 
         WindowDecorationProperties.SetElementRole(TitleDragArea, WindowDecorationsElementRole.TitleBar);
         WindowDecorationProperties.SetElementRole(TitleDragAreaRight, WindowDecorationsElementRole.TitleBar);
-        Opened += (_, _) => UseSquareCorners();
+        Opened += OnOpened;
+    }
+
+    private async void OnOpened(object? sender, EventArgs e)
+    {
+        UseSquareCorners();
+        if (_vm is null || !AppUpdateChecker.ShouldAutoCheck())
+            return;
+
+        try
+        {
+            await _vm.CheckForUpdatesAsync(quietWhenCurrent: true);
+        }
+        catch
+        {
+            // Startup auto-check must never block or crash the window.
+        }
     }
 
     protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
@@ -154,6 +171,7 @@ public partial class MainWindow : Window
             _vm.ShowComparePickAsync = null;
             _vm.ConfirmAsync = null;
             _vm.ShowAboutAsync = null;
+            _vm.ShowUpdateAvailableAsync = null;
             _vm.AdvancedSearch.PickFolderAsync = null;
         }
 
@@ -169,6 +187,14 @@ public partial class MainWindow : Window
         _vm.ShowErrorAsync = (title, message) => new MessageDialog(title, message).ShowDialog(this);
         _vm.PickSavePathAsync = PickSavePathAsync;
         _vm.PickWordAsync = PickWordAsync;
+        _vm.PickImagesAsync = PickImagesAsync;
+        _vm.ShowImageToPdfOptionsAsync = async () =>
+        {
+            var dialog = new ImageToPdfOptionsDialog();
+            if (await dialog.ShowDialog<bool?>(this) != true)
+                return null;
+            return dialog.UseOcr;
+        };
         _vm.ConfirmSaveChangesAsync = async fileName =>
             await new SaveChangesDialog(fileName).ShowDialog<SaveChangesChoice?>(this) ?? SaveChangesChoice.Cancel;
         _vm.PrintDocumentAsync = PrintDocumentAsync;
@@ -179,6 +205,7 @@ public partial class MainWindow : Window
             .ShowDialog<(string Left, string Right)?>(this);
         _vm.ConfirmAsync = (title, message, yes) => new ConfirmDialog(title, message, yes).ShowDialog<bool>(this);
         _vm.ShowAboutAsync = () => new AboutDialog(_vm.Version).ShowDialog(this);
+        _vm.ShowUpdateAvailableAsync = update => new UpdateAvailableDialog(update).ShowDialog(this);
         _vm.AdvancedSearch.PickFolderAsync = PickFolderAsync;
     }
 
@@ -306,6 +333,35 @@ public partial class MainWindow : Window
         });
 
         return files.Count == 0 ? null : files[0].TryGetLocalPath();
+    }
+
+    private async Task<IReadOnlyList<string>?> PickImagesAsync()
+    {
+        var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+        {
+            Title = "Choose images",
+            AllowMultiple = true,
+            FileTypeFilter =
+            [
+                new FilePickerFileType("Images")
+                {
+                    Patterns = ["*.png", "*.jpg", "*.jpeg", "*.bmp", "*.gif", "*.webp"]
+                },
+                FilePickerFileTypes.All
+            ]
+        });
+
+        if (files.Count == 0)
+            return null;
+
+        var paths = new List<string>(files.Count);
+        foreach (var file in files)
+        {
+            if (file.TryGetLocalPath() is { Length: > 0 } path)
+                paths.Add(path);
+        }
+
+        return paths.Count == 0 ? null : paths;
     }
 
     private async Task<string?> PickFolderAsync()

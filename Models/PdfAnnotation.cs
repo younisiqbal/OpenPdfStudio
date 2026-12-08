@@ -13,7 +13,16 @@ public enum AnnotationKind
     Highlight,
     Underline,
     StrikeOut,
-    Squiggly
+    Squiggly,
+    Rectangle,
+    Oval,
+    Polygon,
+    Cloud,
+    Arrow,
+    Line,
+    PolyLine,
+    Arc,
+    Pencil
 }
 
 public enum AnnotationFont
@@ -54,6 +63,7 @@ public enum NoteIcon
 /// <summary>
 /// How an annotation looks. One style covers the whole annotation. <see cref="Color"/> is the note or markup
 /// colour; text annotations use <see cref="TextColor"/>, <see cref="BorderColor"/> and <see cref="FillColor"/>.
+/// Shapes use <see cref="BorderColor"/> / <see cref="Color"/> for stroke and optional <see cref="FillColor"/>.
 /// </summary>
 public sealed record AnnotationStyle
 {
@@ -82,6 +92,28 @@ public sealed record AnnotationStyle
         AnnotationKind.Underline => new AnnotationStyle { Color = Color.FromRgb(0, 120, 215) },
         AnnotationKind.StrikeOut => new AnnotationStyle { Color = Color.FromRgb(230, 0, 0) },
         AnnotationKind.Squiggly => new AnnotationStyle { Color = Color.FromRgb(0, 160, 60) },
+        AnnotationKind.Rectangle or AnnotationKind.Oval or AnnotationKind.Polygon or AnnotationKind.Cloud =>
+            new AnnotationStyle
+            {
+                Color = Color.FromRgb(230, 0, 0),
+                BorderColor = Color.FromRgb(230, 0, 0),
+                BorderWidth = 1.5,
+                // Opaque light fill — PDF paint ops ignore Color.A; use a pale tint instead.
+                FillColor = Color.FromRgb(255, 210, 210)
+            },
+        AnnotationKind.Line or AnnotationKind.Arrow or AnnotationKind.PolyLine or AnnotationKind.Arc =>
+            new AnnotationStyle
+            {
+                Color = Color.FromRgb(230, 0, 0),
+                BorderColor = Color.FromRgb(230, 0, 0),
+                BorderWidth = 1.5
+            },
+        AnnotationKind.Pencil => new AnnotationStyle
+        {
+            Color = Color.FromRgb(0, 0, 0),
+            BorderColor = Color.FromRgb(0, 0, 0),
+            BorderWidth = 2.5
+        },
         _ => new AnnotationStyle()
     };
 }
@@ -89,6 +121,7 @@ public sealed record AnnotationStyle
 /// <summary>
 /// One annotation on a page. Geometry is in PDF points with a top-left origin, like text rects.
 /// For markup, <see cref="Quads"/> are the marked line boxes and <see cref="Bounds"/> is their union.
+/// For shapes/ink, <see cref="Points"/> holds vertices or stroke samples; <see cref="Bounds"/> is their union.
 /// </summary>
 public sealed record PdfAnnotation
 {
@@ -97,6 +130,8 @@ public sealed record PdfAnnotation
     public required AnnotationKind Kind { get; init; }
     public required Rect Bounds { get; init; }
     public IReadOnlyList<Rect> Quads { get; init; } = [];
+    /// <summary>Shape / ink geometry in page points (top-left origin).</summary>
+    public IReadOnlyList<Point> Points { get; init; } = [];
     /// <summary>Sticky-note pellet on the page, in PDF points. Null keeps it parked to the right of the icon.</summary>
     public Rect? PopupBounds { get; init; }
     public string Contents { get; init; } = string.Empty;
@@ -106,6 +141,7 @@ public sealed record PdfAnnotation
 
     public bool IsFreeText => Kind is AnnotationKind.Typewriter or AnnotationKind.Textbox;
     public bool IsMarkup => Kind is AnnotationKind.Highlight or AnnotationKind.Underline or AnnotationKind.StrikeOut or AnnotationKind.Squiggly;
+    public bool IsShape => Kind.IsShape();
 
     public static string NewId() => "ops-" + Guid.NewGuid().ToString("N");
 }

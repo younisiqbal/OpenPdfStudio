@@ -42,7 +42,11 @@
                                        PageWidthPoints="{Binding WidthPoints}" />
             <controls:AnnotationOverlay Annotations="{Binding Annotations}"
                                         PageWidthPoints="{Binding WidthPoints}"
-                                        DraftRect="{Binding DraftRect}" />
+                                        DraftRect="{Binding DraftRect}"
+                                        DraftPoints="{Binding DraftPoints}"
+                                        DraftKind="{Binding DraftKind}" />
+            <controls:PageTextOverlay Visual="{Binding TextEdit}"
+                                      PageWidthPoints="{Binding WidthPoints}" />
             <TextBlock Text="This page could not be rendered."
                        Foreground="#80000000"
                        HorizontalAlignment="Center" VerticalAlignment="Center"

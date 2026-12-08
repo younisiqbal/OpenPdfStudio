@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -18,10 +19,16 @@ public sealed partial class PdfDocumentSession
 {
     private const int AnnotText = 1;
     private const int AnnotFreeText = 3;
+    private const int AnnotLine = 4;
+    private const int AnnotSquare = 5;
+    private const int AnnotCircle = 6;
+    private const int AnnotPolygon = 7;
+    private const int AnnotPolyLine = 8;
     private const int AnnotHighlight = 9;
     private const int AnnotUnderline = 10;
     private const int AnnotSquiggly = 11;
     private const int AnnotStrikeOut = 12;
+    private const int AnnotInk = 15;
     private const int FlagHidden = 2;
     private const int FlagPrint = 4;
     private const int AppearanceNormal = 0;
@@ -177,10 +184,16 @@ public sealed partial class PdfDocumentSession
         {
             AnnotText => AnnotationKind.Note,
             AnnotFreeText => AnnotationKind.Textbox,
+            AnnotLine => AnnotationKind.Line,
+            AnnotSquare => AnnotationKind.Rectangle,
+            AnnotCircle => AnnotationKind.Oval,
+            AnnotPolygon => AnnotationKind.Polygon,
+            AnnotPolyLine => AnnotationKind.PolyLine,
             AnnotHighlight => AnnotationKind.Highlight,
             AnnotUnderline => AnnotationKind.Underline,
             AnnotSquiggly => AnnotationKind.Squiggly,
             AnnotStrikeOut => AnnotationKind.StrikeOut,
+            AnnotInk => AnnotationKind.Pencil,
             _ => null
         };
         if (kind is null)
@@ -217,12 +230,15 @@ public sealed partial class PdfDocumentSession
                 Kind = data.Kind,
                 Bounds = data.Box ?? annotation.Bounds,
                 PopupBounds = data.Popup,
-                Style = data.Style
+                Style = data.Style,
+                Points = data.Points ?? annotation.Points
             };
         }
         else
         {
             annotation = annotation with { Style = ReadForeignStyle(annot, annotation) };
+            if (annotation.IsShape && annotation.Points.Count == 0)
+                annotation = annotation with { Points = ReadShapePoints(annot, annotation, map) };
         }
 
         if (annotation.IsMarkup)
@@ -238,6 +254,39 @@ public sealed partial class PdfDocumentSession
         }
 
         return annotation;
+    }
+
+    private static IReadOnlyList<Point> ReadShapePoints(FpdfAnnotationT annot, PdfAnnotation annotation, PageSpaceMap map)
+    {
+        if (annotation.Kind is AnnotationKind.Line or AnnotationKind.Arrow)
+        {
+            var start = new FS_POINTF_();
+            var end = new FS_POINTF_();
+            if (fpdf_annot.FPDFAnnotGetLine(annot, start, end) != 0)
+                return [map.ToView(start.X, start.Y), map.ToView(end.X, end.Y)];
+        }
+
+        if (annotation.Kind == AnnotationKind.Pencil)
+        {
+            var strokeCount = fpdf_annot.FPDFAnnotGetInkListCount(annot);
+            if (strokeCount > 0)
+            {
+                var pathLen = fpdf_annot.FPDFAnnotGetInkListPath(annot, 0, null!, 0);
+                if (pathLen > 0)
+                {
+                    var buffer = new FS_POINTF_[(int)pathLen];
+                    fpdf_annot.FPDFAnnotGetInkListPath(annot, 0, buffer[0], pathLen);
+                    return buffer.Select(p => map.ToView(p.X, p.Y)).ToList();
+                }
+            }
+        }
+
+        if (annotation.Kind is AnnotationKind.Rectangle)
+            return ShapeGeometry.RectPoints(annotation.Bounds);
+        if (annotation.Kind is AnnotationKind.Oval)
+            return ShapeGeometry.OvalPoints(annotation.Bounds);
+
+        return [];
     }
 
     /// <summary>Style for annotations made by other apps, from the colour, /CA and /DA they carry.</summary>
@@ -315,7 +364,9 @@ public sealed partial class PdfDocumentSession
         fpdf_annot.FPDFAnnotSetFlags(annot, hidden ? FlagHidden | FlagPrint : FlagPrint);
 
         var alpha = (uint)Math.Clamp(Math.Round(style.Opacity * 255), 0, 255);
-        var mainColor = annotation.IsFreeText ? style.BorderColor ?? style.TextColor : style.Color;
+        var mainColor = annotation.IsFreeText || annotation.IsShape
+            ? style.BorderColor ?? style.Color
+            : style.Color;
         fpdf_annot.FPDFAnnotSetColor(annot, FPDFANNOT_COLORTYPE.FPDFANNOT_COLORTYPE_Color, mainColor.R, mainColor.G, mainColor.B, alpha);
 
         var result = annotation;
@@ -331,6 +382,15 @@ public sealed partial class PdfDocumentSession
             SetString(annot, "Name", style.Icon.ToString());
             SetRect(annot, map, annotation.Bounds);
             appearance = AppearanceBuilder.BuildNote(annotation, map);
+        }
+        else if (annotation.IsShape)
+        {
+            result = EnsureShapeGeometry(annotation);
+            SetRect(annot, map, result.Bounds);
+            if (style.FillColor is { } fill && result.Kind.IsClosedShape())
+                fpdf_annot.FPDFAnnotSetColor(annot, FPDFANNOT_COLORTYPE.FPDFANNOT_COLORTYPE_InteriorColor, fill.R, fill.G, fill.B, alpha);
+            WriteShapeVertices(annot, result, map);
+            appearance = AppearanceBuilder.BuildShape(result, map);
         }
         else
         {
@@ -458,6 +518,7 @@ public sealed partial class PdfDocumentSession
         }
 
         _fonts.Clear();
+        CloseEditFonts();
     }
 
     private static int SubtypeOf(AnnotationKind kind) => kind switch
@@ -467,8 +528,51 @@ public sealed partial class PdfDocumentSession
         AnnotationKind.Underline => AnnotUnderline,
         AnnotationKind.Squiggly => AnnotSquiggly,
         AnnotationKind.StrikeOut => AnnotStrikeOut,
+        AnnotationKind.Rectangle => AnnotSquare,
+        AnnotationKind.Oval => AnnotCircle,
+        // Native Line/Polygon/PolyLine CreateAnnot is unreliable across PDFs; Ink + OPSData Kind + AP.
+        AnnotationKind.Line or AnnotationKind.Arrow or AnnotationKind.Polygon or AnnotationKind.Cloud
+            or AnnotationKind.PolyLine or AnnotationKind.Pencil or AnnotationKind.Arc => AnnotInk,
         _ => AnnotFreeText
     };
+
+    private static PdfAnnotation EnsureShapeGeometry(PdfAnnotation annotation)
+    {
+        var points = annotation.Points;
+        if (points.Count == 0)
+        {
+            points = annotation.Kind switch
+            {
+                AnnotationKind.Rectangle => ShapeGeometry.RectPoints(annotation.Bounds),
+                AnnotationKind.Oval => ShapeGeometry.OvalPoints(annotation.Bounds),
+                _ => points
+            };
+        }
+
+        if (points.Count == 0)
+            return annotation with { Bounds = ShapeGeometry.InflateForStroke(annotation.Bounds, annotation.Style.BorderWidth) };
+
+        var bounds = ShapeGeometry.BoundsOf(points, Math.Max(2, annotation.Style.BorderWidth));
+        return annotation with { Points = points, Bounds = bounds };
+    }
+
+    private static void WriteShapeVertices(FpdfAnnotationT annot, PdfAnnotation annotation, PageSpaceMap map)
+    {
+        if (annotation.Points.Count >= 2 && annotation.Kind is AnnotationKind.Line or AnnotationKind.Arrow
+            or AnnotationKind.Polygon or AnnotationKind.Cloud or AnnotationKind.PolyLine
+            or AnnotationKind.Pencil or AnnotationKind.Arc)
+        {
+            fpdf_annot.FPDFAnnotRemoveInkList(annot);
+            var pts = new FS_POINTF_[annotation.Points.Count];
+            for (var i = 0; i < annotation.Points.Count; i++)
+            {
+                var p = map.ToPage(annotation.Points[i]);
+                pts[i] = new FS_POINTF_ { X = (float)p.X, Y = (float)p.Y };
+            }
+
+            fpdf_annot.FPDFAnnotAddInkStroke(annot, pts[0], (ulong)pts.Length);
+        }
+    }
 
     private static string GetString(FpdfAnnotationT annot, string key) =>
         ReadUtf16((ref ushort buffer, ulong length) => fpdf_annot.FPDFAnnotGetStringValue(annot, key, ref buffer, length));
@@ -534,6 +638,7 @@ public sealed partial class PdfDocumentSession
         public double[]? Box { get; set; }
         public double[]? Target { get; set; }
         public double[]? Popup { get; set; }
+        public double[]? Points { get; set; }
         public AnnotationStyleData Style { get; set; } = new();
 
         public static string Serialize(PdfAnnotation annotation) => JsonSerializer.Serialize(new AnnotationData
@@ -541,10 +646,13 @@ public sealed partial class PdfDocumentSession
             Kind = annotation.Kind.ToString(),
             Box = [annotation.Bounds.X, annotation.Bounds.Y, annotation.Bounds.Width, annotation.Bounds.Height],
             Popup = annotation.PopupBounds is { } p ? [p.X, p.Y, p.Width, p.Height] : null,
+            Points = annotation.Points.Count == 0
+                ? null
+                : annotation.Points.SelectMany(pt => new[] { pt.X, pt.Y }).ToArray(),
             Style = AnnotationStyleData.From(annotation.Style)
         });
 
-        public static (AnnotationKind Kind, Rect? Box, Rect? Popup, AnnotationStyle Style)? TryParse(string json)
+        public static (AnnotationKind Kind, Rect? Box, Rect? Popup, AnnotationStyle Style, IReadOnlyList<Point>? Points)? TryParse(string json)
         {
             if (string.IsNullOrWhiteSpace(json))
                 return null;
@@ -562,7 +670,16 @@ public sealed partial class PdfDocumentSession
 
                 Rect? box = data.Box is { Length: 4 } b ? new Rect(b[0], b[1], b[2], b[3]) : null;
                 Rect? popup = data.Popup is { Length: 4 } pop ? new Rect(pop[0], pop[1], pop[2], pop[3]) : null;
-                return (kind, box, popup, data.Style.ToStyle());
+                IReadOnlyList<Point>? points = null;
+                if (data.Points is { Length: >= 2 } flat && flat.Length % 2 == 0)
+                {
+                    var list = new List<Point>(flat.Length / 2);
+                    for (var i = 0; i < flat.Length; i += 2)
+                        list.Add(new Point(flat[i], flat[i + 1]));
+                    points = list;
+                }
+
+                return (kind, box, popup, data.Style.ToStyle(), points);
             }
             catch (JsonException)
             {

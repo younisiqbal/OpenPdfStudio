@@ -108,6 +108,11 @@
                     <PathIcon Data="{StaticResource WordFileIcon}" Width="14" Height="14" />
                   </MenuItem.Icon>
                 </MenuItem>
+                <MenuItem Header="Create PDF from _Images..." Command="{Binding ImageToPdfCommand}">
+                  <MenuItem.Icon>
+                    <PathIcon Data="{StaticResource PictureIcon}" Width="14" Height="14" />
+                  </MenuItem.Icon>
+                </MenuItem>
                 <MenuItem Header="Export to Wor_d..." Command="{Binding ConvertToWordCommand}" />
                 <Separator />
                 <MenuItem Header="_Print..." InputGesture="Ctrl+P" Command="{Binding PrintCommand}">
@@ -150,6 +155,7 @@
                     <PathIcon Data="{StaticResource SettingsIcon}" Width="14" Height="14" />
                   </MenuItem.Icon>
                 </MenuItem>
+                <MenuItem Header="Check for _updates…" Command="{Binding CheckForUpdatesCommand}" />
                 <Separator />
                 <MenuItem Header="E_xit" InputGesture="Alt+F4" Command="{Binding ExitCommand}" />
               </MenuFlyout>
@@ -366,6 +372,13 @@
                   <TextBlock Text="From Word" />
                 </StackPanel>
               </Button>
+              <Button Classes="tool" Command="{Binding ImageToPdfCommand}"
+                      ToolTip.Tip="Create a PDF from images, one page per image">
+                <StackPanel Spacing="2">
+                  <PathIcon Data="{StaticResource PictureIcon}" />
+                  <TextBlock Text="From Images" />
+                </StackPanel>
+              </Button>
             </StackPanel>
 
             <!-- Edit -->
@@ -399,6 +412,15 @@
                 <StackPanel Spacing="2">
                   <PathIcon Data="{StaticResource MergePdfsIcon}" />
                   <TextBlock Text="Merge" />
+                </StackPanel>
+              </Button>
+              <Border Classes="ribbonSeparator" />
+              <Button Classes="tool" Classes.active="{Binding ActiveDocument.IsEditTextTool, FallbackValue=False}"
+                      Command="{Binding ActiveDocument.UseEditTextToolCommand, FallbackValue={x:Null}}"
+                      ToolTip.Tip="Edit the page text. Font, colour and wrapping are kept.">
+                <StackPanel Spacing="2">
+                  <PathIcon Data="{StaticResource EditIcon}" />
+                  <TextBlock Text="Edit Text" />
                 </StackPanel>
               </Button>
             </StackPanel>
@@ -478,11 +500,59 @@
                 </StackPanel>
               </Button>
               <Border Classes="ribbonSeparator" />
-              <Button Classes="tool soon" Command="{Binding Home.ComingSoonCommand}" CommandParameter="Draw"
-                      ToolTip.Tip="Draw (coming soon)">
+              <Button Classes="tool" Classes.active="{Binding ActiveDocument.IsDrawTool, FallbackValue=False}"
+                      ToolTip.Tip="Draw shapes">
+                <Button.Flyout>
+                  <MenuFlyout Placement="BottomEdgeAlignedLeft">
+                    <MenuItem Header="Rectangle"
+                              Command="{Binding ActiveDocument.UseAnnotationToolCommand, FallbackValue={x:Null}}"
+                              CommandParameter="{x:Static models:AnnotationTool.Rectangle}" />
+                    <MenuItem Header="Oval"
+                              Command="{Binding ActiveDocument.UseAnnotationToolCommand, FallbackValue={x:Null}}"
+                              CommandParameter="{x:Static models:AnnotationTool.Oval}" />
+                    <MenuItem Header="Polygon"
+                              Command="{Binding ActiveDocument.UseAnnotationToolCommand, FallbackValue={x:Null}}"
+                              CommandParameter="{x:Static models:AnnotationTool.Polygon}" />
+                    <MenuItem Header="Cloud"
+                              Command="{Binding ActiveDocument.UseAnnotationToolCommand, FallbackValue={x:Null}}"
+                              CommandParameter="{x:Static models:AnnotationTool.Cloud}" />
+                    <MenuItem Header="Arrow"
+                              Command="{Binding ActiveDocument.UseAnnotationToolCommand, FallbackValue={x:Null}}"
+                              CommandParameter="{x:Static models:AnnotationTool.Arrow}" />
+                    <MenuItem Header="Line"
+                              Command="{Binding ActiveDocument.UseAnnotationToolCommand, FallbackValue={x:Null}}"
+                              CommandParameter="{x:Static models:AnnotationTool.Line}" />
+                    <MenuItem Header="Polyline"
+                              Command="{Binding ActiveDocument.UseAnnotationToolCommand, FallbackValue={x:Null}}"
+                              CommandParameter="{x:Static models:AnnotationTool.PolyLine}" />
+                    <MenuItem Header="Arc"
+                              Command="{Binding ActiveDocument.UseAnnotationToolCommand, FallbackValue={x:Null}}"
+                              CommandParameter="{x:Static models:AnnotationTool.Arc}" />
+                  </MenuFlyout>
+                </Button.Flyout>
                 <StackPanel Spacing="2">
                   <PathIcon Data="{StaticResource DrawIcon}" />
                   <TextBlock Text="Draw" />
+                </StackPanel>
+              </Button>
+              <Button Classes="tool" Classes.active="{Binding ActiveDocument.IsPencilTool, FallbackValue=False}"
+                      ToolTip.Tip="Pencil (freehand ink)">
+                <Button.Flyout>
+                  <MenuFlyout Placement="BottomEdgeAlignedLeft">
+                    <MenuItem Header="Thin"
+                              Command="{Binding ActiveDocument.UsePencilSizeCommand, FallbackValue={x:Null}}"
+                              CommandParameter="Thin" />
+                    <MenuItem Header="Medium"
+                              Command="{Binding ActiveDocument.UsePencilSizeCommand, FallbackValue={x:Null}}"
+                              CommandParameter="Medium" />
+                    <MenuItem Header="Thick"
+                              Command="{Binding ActiveDocument.UsePencilSizeCommand, FallbackValue={x:Null}}"
+                              CommandParameter="Thick" />
+                  </MenuFlyout>
+                </Button.Flyout>
+                <StackPanel Spacing="2">
+                  <PathIcon Data="{StaticResource DrawIcon}" />
+                  <TextBlock Text="Pencil" />
                 </StackPanel>
               </Button>
               <Button Classes="tool soon" Command="{Binding Home.ComingSoonCommand}" CommandParameter="Picture"
@@ -492,8 +562,10 @@
                   <TextBlock Text="Picture" />
                 </StackPanel>
               </Button>
-              <Button Classes="tool soon" Command="{Binding Home.ComingSoonCommand}" CommandParameter="Erase"
-                      ToolTip.Tip="Erase (coming soon)">
+              <Button Classes="tool" Classes.active="{Binding ActiveDocument.IsEraserTool, FallbackValue=False}"
+                      Command="{Binding ActiveDocument.UseAnnotationToolCommand, FallbackValue={x:Null}}"
+                      CommandParameter="{x:Static models:AnnotationTool.Eraser}"
+                      ToolTip.Tip="Erase ink or delete a shape">
                 <StackPanel Spacing="2">
                   <PathIcon Data="{StaticResource EraseIcon}" />
                   <TextBlock Text="Erase" />

@@ -220,14 +220,15 @@ public static class PdfFlowLayout
         return lines;
     }
 
-    private static List<Paragraph> BuildParagraphs(List<Line> lines)
+    private static List<Paragraph> BuildParagraphs(List<Line> lines, Func<Paragraph, Line, bool>? continues = null)
     {
+        var rule = continues ?? Continues;
         var paragraphs = new List<Paragraph>();
         Paragraph? current = null;
 
         foreach (var line in lines)
         {
-            if (current is null || !Continues(current, line))
+            if (current is null || !rule(current, line))
             {
                 current = new Paragraph();
                 paragraphs.Add(current);
@@ -270,6 +271,44 @@ public static class PdfFlowLayout
             if (last.Right < right - size * 4 && !centers)
                 return false;
         }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Tighter merge for click-to-edit so stacked invoice lines (email / phone) stay separate.
+    /// Does not merge on center alignment alone.
+    /// </summary>
+    private static bool ContinuesEditable(Paragraph paragraph, Line next)
+    {
+        var last = paragraph.Last;
+        if (last.Tabs.Count > 0 || next.Tabs.Count > 0)
+            return false;
+
+        var size = Math.Max(last.FontSize, next.FontSize);
+        var step = next.Baseline - last.Baseline;
+        if (step <= 0 || step > size * 1.25)
+            return false;
+
+        var ratio = Math.Max(last.FontSize, next.FontSize) / Math.Max(Math.Min(last.FontSize, next.FontSize), 0.1);
+        if (ratio > 1.15)
+            return false;
+
+        if (StartsWithBullet(next.FirstText()))
+            return false;
+
+        var lefts = Math.Abs(next.Left - paragraph.BodyLeft) <= size * 0.5;
+        var firstLineIndent = paragraph.Lines.Count == 1 && next.Left < last.Left && last.Left - next.Left <= size * 4;
+        if (!lefts && !firstLineIndent)
+            return false;
+
+        var right = Math.Max(paragraph.MaxRight, next.Right);
+        if (last.Right < right - size * 4)
+            return false;
+
+        // Contact-style stacks: a clearly shorter next line is a new paragraph.
+        if (next.Right < last.Right - size * 2)
+            return false;
 
         return true;
     }
@@ -453,13 +492,51 @@ public static class PdfFlowLayout
     }
 
     /// <summary>
+    /// Family name for the format panel. Never returns the literal "Embedded" placeholder —
+    /// falls back to a Kind label so the combo can show a real face without forcing sys: restyle.
+    /// </summary>
+    public static string DisplayFontName(string? raw, PdfFlowFontKind kind)
+    {
+        var cleaned = CleanFontName(raw ?? "");
+        if (!string.IsNullOrWhiteSpace(cleaned)
+            && !string.Equals(cleaned, "Embedded", StringComparison.OrdinalIgnoreCase))
+            return cleaned;
+
+        return kind switch
+        {
+            PdfFlowFontKind.Serif => "Times New Roman",
+            PdfFlowFontKind.Mono => "Courier New",
+            _ => "Arial"
+        };
+    }
+
+    /// <summary>True when a PDF face name implies a bold weight.</summary>
+    public static bool NameImpliesBold(string? raw) =>
+        !string.IsNullOrWhiteSpace(raw)
+        && (raw.Contains("Bold", StringComparison.OrdinalIgnoreCase)
+            || raw.Contains("Black", StringComparison.OrdinalIgnoreCase)
+            || raw.Contains("Heavy", StringComparison.OrdinalIgnoreCase)
+            || raw.Contains("Semibold", StringComparison.OrdinalIgnoreCase)
+            || raw.Contains("SemiBold", StringComparison.OrdinalIgnoreCase)
+            || raw.Contains("DemiBold", StringComparison.OrdinalIgnoreCase)
+            || raw.Contains("Demibold", StringComparison.OrdinalIgnoreCase)
+            || raw.Contains("Semi Bold", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>True when a PDF face name implies italic / oblique.</summary>
+    public static bool NameImpliesItalic(string? raw) =>
+        !string.IsNullOrWhiteSpace(raw)
+        && (raw.Contains("Italic", StringComparison.OrdinalIgnoreCase)
+            || raw.Contains("Oblique", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
     /// Turns a PDF font name such as "ABCDEF+TimesNewRomanPS-BoldMT" into a family a word processor
     /// will recognise ("Times New Roman").
     /// </summary>
     public static string CleanFontName(string raw)
     {
+        // Empty names used to become "Calibri", which made the page-text font combo snap and restyle.
         if (string.IsNullOrWhiteSpace(raw))
-            return "Calibri";
+            return "Embedded";
 
         var name = raw;
         var plus = name.IndexOf('+');
@@ -506,7 +583,7 @@ public static class PdfFlowLayout
         var family = string.Join(' ', spaced.ToString().Split(' ', StringSplitOptions.RemoveEmptyEntries));
         return family switch
         {
-            "" => "Calibri",
+            "" => "Embedded",
             "Helvetica" or "Arial MT" => "Arial",
             "Times" or "Times Roman" => "Times New Roman",
             "Courier" => "Courier New",
@@ -546,4 +623,142 @@ public static class PdfFlowLayout
 
         return PdfFlowFontKind.Sans;
     }
+
+    /// <summary>
+    /// Paragraphs a click can edit. <paramref name="pageWidth"/> and <paramref name="pageHeight"/> are in points.
+    /// Uses a tight horizontal gap so neighbouring table cells stay separate paragraphs.
+    /// </summary>
+    public static IReadOnlyList<PdfEditParagraph> BuildEditable(double pageWidth, double pageHeight, IReadOnlyList<PdfFlowChar> chars)
+    {
+        if (chars.Count == 0 || pageWidth <= 0 || pageHeight <= 0)
+            return [];
+
+        // Tight gap (not BuildFragments): cells often sit closer than 12 pt.
+        var lines = BuildEditableFragments(chars);
+        if (lines.Count == 0)
+            return [];
+
+        var contentLeft = lines.Min(l => l.Left);
+        var contentRight = lines.Max(l => l.Right);
+        var paragraphs = BuildParagraphs(lines, ContinuesEditable);
+        var result = new List<PdfEditParagraph>(paragraphs.Count);
+        foreach (var paragraph in paragraphs)
+        {
+            var block = ToBlock(paragraph, new PdfFlowMargins(0, 0, contentLeft, Math.Max(0, pageWidth - contentRight)),
+                contentLeft, contentRight);
+            var editLines = new List<PdfEditLine>(paragraph.Lines.Count);
+            Rect? bounds = null;
+            foreach (var line in paragraph.Lines)
+            {
+                var ink = line.Chars.Where(c => !char.IsWhiteSpace(c.Value) && c.Box.Width > 0 && c.Box.Height > 0).ToList();
+                var box = ink.Count == 0
+                    ? new Rect(line.Left, line.Top, Math.Max(0, line.Right - line.Left), Math.Max(line.Bottom - line.Top, line.FontSize))
+                    : ink.Aggregate(ink[0].Box, (union, c) => union.Union(c.Box));
+                bounds = bounds is { } have ? have.Union(box) : box;
+                editLines.Add(new PdfEditLine(line.Baseline, line.Left, line.Right, box.Top, box.Bottom, line.Chars.ToList()));
+            }
+
+            if (bounds is not { } area || area.Width <= 0 || area.Height <= 0)
+                continue;
+
+            result.Add(new PdfEditParagraph(
+                paragraph.BodyLeft,
+                paragraph.MaxRight,
+                paragraph.First.Left,
+                paragraph.First.Baseline,
+                block.LineSpacing,
+                block.Alignment,
+                area,
+                IsRotated(paragraph),
+                editLines));
+        }
+
+        return result;
+    }
+
+    private static bool IsRotated(Paragraph paragraph)
+    {
+        foreach (var line in paragraph.Lines)
+        {
+            var ink = line.Chars.Where(c => !char.IsWhiteSpace(c.Value) && c.Box.Width > 0).ToList();
+            if (ink.Count < 2)
+                continue;
+
+            var dx = Math.Abs(ink[^1].Box.Center.X - ink[0].Box.Center.X);
+            var dy = Math.Abs(ink[^1].Box.Center.Y - ink[0].Box.Center.Y);
+            if (dy > 4 && dy > dx * 0.35)
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Like <see cref="BuildFragments"/> but splits on a smaller gap so tight table cells do not join.
+    /// </summary>
+    private static List<Line> BuildEditableFragments(IReadOnlyList<PdfFlowChar> chars)
+    {
+        var lines = new List<Line>();
+        var current = new Line();
+
+        void Close()
+        {
+            if (current.HasInk)
+            {
+                current.Finish();
+                lines.Add(current);
+            }
+
+            current = new Line();
+        }
+
+        foreach (var c in chars)
+        {
+            if (c.IsLineBreak)
+            {
+                Close();
+                continue;
+            }
+
+            var isInk = !char.IsWhiteSpace(c.Value) && (c.Box.Width > 0 || c.Box.Height > 0);
+            if (isInk && current.HasInk)
+            {
+                var center = (c.Box.Top + c.Box.Bottom) / 2;
+                var size = Math.Max(current.FontSize, c.Style.FontSize);
+                var tolerance = size * 0.3;
+                var offLine = center < current.Top - tolerance || center > current.Bottom + tolerance;
+                var jumpedBack = c.Box.Left < current.Left - c.Style.FontSize;
+                var gap = c.Box.Left - current.Right > Math.Max(size * 0.6, 4);
+                if (offLine || jumpedBack || gap)
+                    Close();
+            }
+
+            if (isInk || current.Chars.Count > 0)
+                current.Add(c);
+        }
+
+        Close();
+        return lines;
+    }
 }
+
+/// <summary>One visual line of a paragraph that can be edited, in top-left page points.</summary>
+public sealed record PdfEditLine(
+    double Baseline,
+    double Left,
+    double Right,
+    double Top,
+    double Bottom,
+    IReadOnlyList<PdfFlowChar> Chars);
+
+/// <summary>A paragraph reconstructed from positioned glyphs. <see cref="Right"/> is the wrap edge.</summary>
+public sealed record PdfEditParagraph(
+    double Left,
+    double Right,
+    double FirstLineLeft,
+    double FirstBaseline,
+    double LineSpacing,
+    PdfFlowAlignment Alignment,
+    Rect Bounds,
+    bool Rotated,
+    IReadOnlyList<PdfEditLine> Lines);

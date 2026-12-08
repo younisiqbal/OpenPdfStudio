@@ -42,7 +42,9 @@ public partial class DocumentViewModel
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsNoteTool), nameof(IsTypewriterTool), nameof(IsTextboxTool),
         nameof(IsHighlightTool), nameof(IsUnderlineTool), nameof(IsStrikeOutTool),
-        nameof(IsSquigglyTool), nameof(IsLineMarkupTool), nameof(HasAnnotationTool), nameof(IsMarkupTool))]
+        nameof(IsSquigglyTool), nameof(IsLineMarkupTool), nameof(HasAnnotationTool), nameof(IsMarkupTool),
+        nameof(IsShapeTool), nameof(IsDragShapeTool), nameof(IsVertexShapeTool), nameof(IsInkTool),
+        nameof(IsEraserTool), nameof(IsDrawTool), nameof(IsPencilTool))]
     private AnnotationTool _annotationTool = AnnotationTool.None;
 
     [ObservableProperty]
@@ -69,6 +71,13 @@ public partial class DocumentViewModel
     public bool HasAnnotationTool => AnnotationTool != AnnotationTool.None;
     public bool IsMarkupTool => AnnotationTool.IsMarkup();
     public bool IsFreetextTool => AnnotationTool is AnnotationTool.Typewriter or AnnotationTool.Textbox;
+    public bool IsShapeTool => AnnotationTool.IsShape();
+    public bool IsDragShapeTool => AnnotationTool.IsDragShape();
+    public bool IsVertexShapeTool => AnnotationTool.IsVertexShape();
+    public bool IsInkTool => AnnotationTool.IsInk();
+    public bool IsEraserTool => AnnotationTool == AnnotationTool.Eraser;
+    public bool IsDrawTool => AnnotationTool.IsShape();
+    public bool IsPencilTool => AnnotationTool == AnnotationTool.Pencil;
     public bool IsSelectAnnotationTool => Tool == ViewerTool.SelectAnnotation;
     public bool CanUndo => _undo.CanUndo;
     public bool CanRedo => _undo.CanRedo;
@@ -152,8 +161,19 @@ public partial class DocumentViewModel
     public void FinishAnnotationTool()
     {
         var oneShot = AnnotationTool is AnnotationTool.Note or AnnotationTool.Textbox or AnnotationTool.Typewriter;
-        if (oneShot || !KeepToolSelected)
+        if (oneShot || (!KeepToolSelected && AnnotationTool != AnnotationTool.Eraser))
             AnnotationTool = AnnotationTool.None;
+    }
+
+    [RelayCommand]
+    private async Task UsePencilSize(string? sizeName)
+    {
+        var match = AnnotationToolExtensions.PencilSizes.FirstOrDefault(s =>
+            string.Equals(s.Name, sizeName, StringComparison.OrdinalIgnoreCase));
+        var width = match.Name is null ? 2.5 : match.Width;
+        var style = ViewerPreferences.GetAnnotationStyle(AnnotationKind.Pencil);
+        ViewerPreferences.SetAnnotationStyle(AnnotationKind.Pencil, style with { BorderWidth = width });
+        await UseAnnotationTool(AnnotationTool.Pencil);
     }
 
     public AnnotationViewModel? HitTestAnnotation(int pageIndex, Point point)
@@ -202,6 +222,13 @@ public partial class DocumentViewModel
         if (annotation.IsMarkup)
             return annotation.Quads.Any(q => q.Inflate(1).Contains(point));
 
+        if (annotation.Kind.IsPathShape() && annotation.Points.Count >= 2)
+        {
+            var pad = Math.Max(6, annotation.Style.BorderWidth * 2);
+            if (ShapeGeometry.DistanceToPath(annotation.Points, point) <= pad)
+                return true;
+        }
+
         return annotation.Bounds.Inflate(annotation.Kind == AnnotationKind.Note ? 2 : 1).Contains(point);
     }
 
@@ -249,7 +276,7 @@ public partial class DocumentViewModel
         if (!add)
         {
             NotePopupRequested?.Invoke(annotation.Kind == AnnotationKind.Note ? annotation : null);
-            MarkupChromeRequested?.Invoke(annotation.Model.IsMarkup ? annotation : null);
+            MarkupChromeRequested?.Invoke(annotation.Model.IsMarkup || annotation.Model.IsShape ? annotation : null);
         }
     }
 
@@ -289,6 +316,12 @@ public partial class DocumentViewModel
         {
             page.AnnotationsLoaded = false;
         }
+    }
+
+    public async Task DuplicateAnnotationAsync(AnnotationViewModel source)
+    {
+        var clone = Offset(source.Model, new Vector(12, 12)) with { Id = PdfAnnotation.NewId() };
+        await AddAnnotationAsync(clone);
     }
 
     public async Task<AnnotationViewModel?> AddAnnotationAsync(PdfAnnotation annotation, bool beginEdit = false)
@@ -350,6 +383,112 @@ public partial class DocumentViewModel
         Author = Environment.UserName,
         Style = ViewerPreferences.GetAnnotationStyle(AnnotationKind.Textbox)
     };
+
+    public PdfAnnotation CreateClosedShape(AnnotationKind kind, int pageIndex, Rect bounds)
+    {
+        var box = NormalizeShapeBox(bounds);
+        var style = ViewerPreferences.GetAnnotationStyle(kind);
+        var baseAnnot = new PdfAnnotation
+        {
+            Id = PdfAnnotation.NewId(),
+            PageIndex = pageIndex,
+            Kind = kind,
+            Bounds = box,
+            Author = Environment.UserName,
+            Style = style
+        };
+
+        if (kind is AnnotationKind.Polygon or AnnotationKind.Cloud)
+            return ShapeGeometry.WithGeometry(baseAnnot, ShapeGeometry.RectPoints(box));
+
+        return baseAnnot;
+    }
+
+    public PdfAnnotation CreateLineShape(AnnotationKind kind, int pageIndex, Point start, Point end)
+    {
+        var style = ViewerPreferences.GetAnnotationStyle(kind);
+        return ShapeGeometry.WithGeometry(new PdfAnnotation
+        {
+            Id = PdfAnnotation.NewId(),
+            PageIndex = pageIndex,
+            Kind = kind,
+            Bounds = default,
+            Author = Environment.UserName,
+            Style = style
+        }, ShapeGeometry.LinePoints(start, end));
+    }
+
+    public PdfAnnotation CreateVertexShape(AnnotationKind kind, int pageIndex, IReadOnlyList<Point> vertices)
+    {
+        var style = ViewerPreferences.GetAnnotationStyle(kind);
+        IReadOnlyList<Point> points = kind == AnnotationKind.Arc && vertices.Count >= 3
+            ? ShapeGeometry.ArcThrough(vertices[0], vertices[1], vertices[2])
+            : vertices.ToList();
+        return ShapeGeometry.WithGeometry(new PdfAnnotation
+        {
+            Id = PdfAnnotation.NewId(),
+            PageIndex = pageIndex,
+            Kind = kind,
+            Bounds = default,
+            Author = Environment.UserName,
+            Style = style
+        }, points);
+    }
+
+    public PdfAnnotation CreatePencil(int pageIndex, IReadOnlyList<Point> stroke)
+    {
+        var style = ViewerPreferences.GetAnnotationStyle(AnnotationKind.Pencil);
+        return ShapeGeometry.WithGeometry(new PdfAnnotation
+        {
+            Id = PdfAnnotation.NewId(),
+            PageIndex = pageIndex,
+            Kind = AnnotationKind.Pencil,
+            Bounds = default,
+            Author = Environment.UserName,
+            Style = style
+        }, stroke.ToList(), style.BorderWidth);
+    }
+
+    public async Task EraseAtAsync(int pageIndex, Point point, double radius)
+    {
+        if (pageIndex < 0 || pageIndex >= Pages.Count)
+            return;
+
+        AnnotationViewModel? hit = null;
+        foreach (var annotation in Pages[pageIndex].Annotations.Reverse())
+        {
+            if (!HitBounds(annotation.Model, point))
+                continue;
+            hit = annotation;
+            break;
+        }
+
+        if (hit is null)
+            return;
+
+        if (hit.Kind == AnnotationKind.Pencil)
+        {
+            var before = hit.Model;
+            var onStroke = ShapeGeometry.DistanceToPath(before.Points, point) <= radius;
+            var next = onStroke ? [] : ShapeGeometry.EraseNear(before.Points, point, radius);
+            if (onStroke || next.Count < 2)
+            {
+                SelectAnnotation(hit, add: false);
+                await DeleteSelectedAnnotations();
+                return;
+            }
+
+            var after = ShapeGeometry.WithGeometry(before, next, before.Style.BorderWidth);
+            await WriteUpdateAsync(hit, before, after, before.Id + ":erase", StyleMergeWindow);
+            return;
+        }
+
+        if (hit.Model.IsShape)
+        {
+            SelectAnnotation(hit, add: false);
+            await DeleteSelectedAnnotations();
+        }
+    }
 
     [RelayCommand]
     public async Task MarkupSelection(string? kindName)
@@ -656,12 +795,9 @@ public partial class DocumentViewModel
             var bounds = next[i];
             if (bounds == before.Bounds)
                 continue;
-            var delta = bounds.TopLeft - before.Bounds.TopLeft;
-            var after = before with
-            {
-                Bounds = bounds,
-                Modified = DateTimeOffset.Now
-            };
+            var after = Offset(before, bounds.TopLeft - before.Bounds.TopLeft);
+            if (after.Bounds == before.Bounds && after.Points == before.Points)
+                continue;
             changes.Add(new AnnotationChange(before, after));
         }
 
@@ -675,10 +811,17 @@ public partial class DocumentViewModel
     }
 
     [RelayCommand(CanExecute = nameof(CanUndo))]
-    private Task Undo() => ApplyHistoryAsync(_undo.PopUndo(), reverse: true);
+    private Task Undo() => ApplyStepAsync(_undo.PopUndo(), reverse: true);
 
     [RelayCommand(CanExecute = nameof(CanRedo))]
-    private Task Redo() => ApplyHistoryAsync(_undo.PopRedo(), reverse: false);
+    private Task Redo() => ApplyStepAsync(_undo.PopRedo(), reverse: false);
+
+    private Task ApplyStepAsync(EditStep? step, bool reverse) => step switch
+    {
+        AnnotationEdit edit => ApplyHistoryAsync(edit.Changes, reverse),
+        TextEditStep edit => ApplyTextRevisionAsync(edit.Revision, reverse),
+        _ => Task.CompletedTask
+    };
 
     private async Task ApplyHistoryAsync(IReadOnlyList<AnnotationChange>? changes, bool reverse)
     {
@@ -835,6 +978,14 @@ public partial class DocumentViewModel
     public static PdfAnnotation Offset(PdfAnnotation annotation, Vector delta)
     {
         var quads = annotation.Quads.Count == 0 ? annotation.Quads : annotation.Quads.Select(q => new Rect(q.TopLeft + delta, q.Size)).ToList();
+        if (annotation.Points.Count > 0)
+        {
+            return ShapeGeometry.WithGeometry(
+                annotation with { Quads = quads },
+                ShapeGeometry.Offset(annotation.Points, delta),
+                annotation.Style.BorderWidth);
+        }
+
         var bounds = new Rect(annotation.Bounds.TopLeft + delta, annotation.Bounds.Size);
         if (annotation.Kind == AnnotationKind.Note)
             bounds = new Rect(bounds.TopLeft, new Size(NoteSize, NoteSize));
@@ -863,7 +1014,16 @@ public partial class DocumentViewModel
         if (handle is AnnotationHandle.Bottom or AnnotationHandle.BottomLeft or AnnotationHandle.BottomRight)
             bottom += delta.Y;
 
-        var bounds = NormalizeBox(new Rect(new Point(left, top), new Point(right, bottom)));
+        var bounds = annotation.IsFreeText
+            ? NormalizeBox(new Rect(new Point(left, top), new Point(right, bottom)))
+            : NormalizeShapeBox(new Rect(new Point(left, top), new Point(right, bottom)));
+
+        if (annotation.Points.Count > 0)
+        {
+            var points = ShapeGeometry.ScaleToBounds(annotation.Points, annotation.Bounds, bounds);
+            return ShapeGeometry.WithGeometry(annotation, points, annotation.Style.BorderWidth);
+        }
+
         return annotation with { Bounds = bounds, Modified = DateTimeOffset.Now };
     }
 
@@ -871,6 +1031,13 @@ public partial class DocumentViewModel
     {
         var width = Math.Max(AppearanceBuilder.MinBoxWidth, Math.Abs(bounds.Width));
         var height = Math.Max(16, Math.Abs(bounds.Height));
+        return new Rect(Math.Min(bounds.X, bounds.X + bounds.Width), Math.Min(bounds.Y, bounds.Y + bounds.Height), width, height);
+    }
+
+    private static Rect NormalizeShapeBox(Rect bounds)
+    {
+        var width = Math.Max(4, Math.Abs(bounds.Width));
+        var height = Math.Max(4, Math.Abs(bounds.Height));
         return new Rect(Math.Min(bounds.X, bounds.X + bounds.Width), Math.Min(bounds.Y, bounds.Y + bounds.Height), width, height);
     }
 

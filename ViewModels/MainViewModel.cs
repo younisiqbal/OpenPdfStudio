@@ -140,6 +140,9 @@ public partial class MainViewModel : ViewModelBase
 
     public Func<Task>? ShowAboutAsync { get; set; }
 
+    /// <summary>Shows the update-available dialog. Argument: check result with upgrade details.</summary>
+    public Func<UpdateCheckResult, Task>? ShowUpdateAvailableAsync { get; set; }
+
     public MainViewModel()
     {
         _isRibbonCollapsed = ViewerPreferences.RibbonCollapsed;

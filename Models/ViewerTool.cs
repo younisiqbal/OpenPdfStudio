@@ -5,5 +5,6 @@ public enum ViewerTool
     Hand,
     Select,
     SelectAnnotation,
-    Snapshot
+    Snapshot,
+    EditText
 }

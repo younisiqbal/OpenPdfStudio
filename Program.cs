@@ -1,6 +1,9 @@
 ﻿using System;
+using System.Linq;
+using System.Threading.Tasks;
 using Avalonia;
 using OpenPdfStudio.Services;
+using OpenPdfStudio.Services.Pdf.Text;
 
 namespace OpenPdfStudio;
 
@@ -12,6 +15,16 @@ sealed class Program
     [STAThread]
     public static void Main(string[] args)
     {
+        if (args.Any(a => string.Equals(a, "--smoke-text-edit", StringComparison.OrdinalIgnoreCase)
+                          || string.Equals(a, "--smoke-wipe-diag", StringComparison.OrdinalIgnoreCase)))
+        {
+            // Font assets need Avalonia's IAssetLoader without showing a window.
+            BuildAvaloniaApp().SetupWithoutStarting();
+            // Run off the STA thread so PdfiumWorker.InvokeAsync cannot deadlock on GetResult.
+            Environment.ExitCode = Task.Run(() => TextEditSmoke.RunAsync(args)).GetAwaiter().GetResult();
+            return;
+        }
+
         if (!SingleInstance.TryClaim(out var instance))
         {
             SingleInstance.Forward(args);

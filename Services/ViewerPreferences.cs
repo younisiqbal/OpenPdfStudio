@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Text.Json;
 using OpenPdfStudio.Models;
+using OpenPdfStudio.Services.Ocr;
 
 namespace OpenPdfStudio.Services;
 
@@ -24,8 +25,12 @@ public static class ViewerPreferences
     private static readonly string PageLayoutFilePath = Path.Combine(SettingsDirectory, "page-layout.txt");
     private static readonly string OrganizeLayoutFilePath = Path.Combine(SettingsDirectory, "organize-layout.txt");
     private static readonly string OrganizeTileSizeFilePath = Path.Combine(SettingsDirectory, "organize-tile-size.txt");
+    private static readonly string OcrEngineFilePath = Path.Combine(SettingsDirectory, "ocr-engine.txt");
+    private static readonly string ImageToPdfUseOcrFilePath = Path.Combine(SettingsDirectory, "image-to-pdf-use-ocr.txt");
 
     private static HandCursorStyle? _handCursorStyle;
+    private static OcrEngineKind? _ocrEngine;
+    private static bool? _imageToPdfUseOcr;
     private static (bool Show, RulerUnit Unit)? _ruler;
     private static bool? _showCommentToolbar;
     private static bool? _keepToolSelected;
@@ -91,6 +96,36 @@ public static class ViewerPreferences
 
             _handCursorStyle = value;
             Save(HandCursorFilePath, value.ToString());
+            Changed?.Invoke();
+        }
+    }
+
+    /// <summary>Preferred OCR backend for Image to PDF when OCR is enabled.</summary>
+    public static OcrEngineKind OcrEngine
+    {
+        get => _ocrEngine ??= Load(OcrEngineFilePath, OcrEngineKind.Tesseract);
+        set
+        {
+            if (_ocrEngine == value)
+                return;
+
+            _ocrEngine = value;
+            Save(OcrEngineFilePath, value.ToString());
+            Changed?.Invoke();
+        }
+    }
+
+    /// <summary>Last Image to PDF "Make text searchable" checkbox value.</summary>
+    public static bool ImageToPdfUseOcr
+    {
+        get => _imageToPdfUseOcr ??= LoadBool(ImageToPdfUseOcrFilePath, false);
+        set
+        {
+            if (_imageToPdfUseOcr == value)
+                return;
+
+            _imageToPdfUseOcr = value;
+            Save(ImageToPdfUseOcrFilePath, value.ToString());
             Changed?.Invoke();
         }
     }

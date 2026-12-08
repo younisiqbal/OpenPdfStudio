@@ -42,6 +42,9 @@ public partial class MarkupMiniBar : UserControl
     public void SetColor(Color color) =>
         Swatch.Fill = new SolidColorBrush(color);
 
+    public void SetCopyMode(bool duplicate) =>
+        ToolTip.SetTip(CopyButton, duplicate ? "Duplicate" : "Copy");
+
     private void FillColors()
     {
         ColorGrid.Children.Clear();

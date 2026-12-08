@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using OpenPdfStudio.Models;
+using OpenPdfStudio.Services.Pdf.Text;
 
 namespace OpenPdfStudio.ViewModels;
 
@@ -11,12 +12,19 @@ public sealed record AnnotationChange(PdfAnnotation? Before, PdfAnnotation? Afte
     public string Id => After?.Id ?? Before!.Id;
 }
 
-/// <summary>Undo and redo history for annotation edits in one document.</summary>
+/// <summary>One undo step. Annotation edits and page-text edits share a single timeline.</summary>
+public abstract record EditStep;
+
+public sealed record AnnotationEdit(IReadOnlyList<AnnotationChange> Changes) : EditStep;
+
+public sealed record TextEditStep(PdfTextRevision Revision) : EditStep;
+
+/// <summary>Undo and redo history for annotation edits and page-text edits in one document.</summary>
 public sealed class AnnotationUndoStack
 {
     private const int MaxEntries = 200;
 
-    private sealed record Entry(IReadOnlyList<AnnotationChange> Changes, string? MergeKey, DateTime Time);
+    private sealed record Entry(EditStep Step, string? MergeKey, DateTime Time);
 
     private readonly List<Entry> _undo = new();
     private readonly Stack<Entry> _redo = new();
@@ -38,24 +46,31 @@ public sealed class AnnotationUndoStack
         var now = DateTime.UtcNow;
         _redo.Clear();
 
-        if (mergeKey is not null && _undo.Count > 0 && _undo[^1] is { } last && last.MergeKey == mergeKey &&
-            (mergeWindow is null || now - last.Time <= mergeWindow))
+        if (mergeKey is not null && _undo.Count > 0 && _undo[^1] is { } last && last.Step is AnnotationEdit previous
+            && last.MergeKey == mergeKey && (mergeWindow is null || now - last.Time <= mergeWindow))
         {
-            _undo[^1] = new Entry(Merge(last.Changes, changes), mergeKey, now);
-            if (_undo[^1].Changes.Count == 0)
+            var merged = Merge(previous.Changes, changes);
+            if (merged.Count == 0)
                 _undo.RemoveAt(_undo.Count - 1);
+            else
+                _undo[^1] = new Entry(new AnnotationEdit(merged), mergeKey, now);
         }
         else
         {
-            _undo.Add(new Entry(changes, mergeKey, now));
-            if (_undo.Count > MaxEntries)
-                _undo.RemoveAt(0);
+            Add(new AnnotationEdit(changes), mergeKey, now);
         }
 
         Changed?.Invoke();
     }
 
-    public IReadOnlyList<AnnotationChange>? PopUndo()
+    public void Push(PdfTextRevision revision)
+    {
+        _redo.Clear();
+        Add(new TextEditStep(revision), null, DateTime.UtcNow);
+        Changed?.Invoke();
+    }
+
+    public EditStep? PopUndo()
     {
         if (_undo.Count == 0)
             return null;
@@ -64,10 +79,10 @@ public sealed class AnnotationUndoStack
         _undo.RemoveAt(_undo.Count - 1);
         _redo.Push(entry with { MergeKey = null });
         Changed?.Invoke();
-        return entry.Changes;
+        return entry.Step;
     }
 
-    public IReadOnlyList<AnnotationChange>? PopRedo()
+    public EditStep? PopRedo()
     {
         if (_redo.Count == 0)
             return null;
@@ -75,7 +90,14 @@ public sealed class AnnotationUndoStack
         var entry = _redo.Pop();
         _undo.Add(entry);
         Changed?.Invoke();
-        return entry.Changes;
+        return entry.Step;
+    }
+
+    private void Add(EditStep step, string? mergeKey, DateTime time)
+    {
+        _undo.Add(new Entry(step, mergeKey, time));
+        if (_undo.Count > MaxEntries)
+            _undo.RemoveAt(0);
     }
 
     private static List<AnnotationChange> Merge(IReadOnlyList<AnnotationChange> first, IReadOnlyList<AnnotationChange> second)

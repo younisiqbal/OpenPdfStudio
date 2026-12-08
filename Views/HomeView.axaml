@@ -278,6 +278,7 @@
                   <MenuItem Header="_Help">
                     <MenuItem Header="_Documentation" Command="{Binding OpenDocumentationCommand}" />
                     <MenuItem Header="_Report an issue" Command="{Binding ReportIssueCommand}" />
+                    <MenuItem Header="Check for _updates…" Command="{Binding CheckForUpdatesCommand}" />
                     <Separator />
                     <MenuItem Header="_About OpenPdfStudio" Command="{Binding ShowAboutCommand}" />
                   </MenuItem>
@@ -369,14 +370,12 @@
                 </StackPanel>
               </Button>
 
-              <Button Classes="taskCard" Command="{Binding ComingSoonCommand}" CommandParameter="Scan to PDF"
-                      ToolTip.Tip="Turn scans or images into a PDF">
+              <Button Classes="taskCard"
+                      Command="{Binding $parent[Window].((vm:MainViewModel)DataContext).ImageToPdfCommand}"
+                      ToolTip.Tip="Turn images into a PDF, one page per image">
                 <StackPanel Spacing="14">
-                  <PathIcon Data="{StaticResource ScannerIcon}" Foreground="#1A73E8" />
-                  <StackPanel Spacing="2">
-                    <TextBlock Classes="label" Text="Scan to PDF" />
-                    <TextBlock Classes="soon" Text="Coming soon" />
-                  </StackPanel>
+                  <PathIcon Data="{StaticResource PictureIcon}" Foreground="#1A73E8" />
+                  <TextBlock Classes="label" Text="Image to PDF" />
                 </StackPanel>
               </Button>
 

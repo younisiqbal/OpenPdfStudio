@@ -8,6 +8,7 @@ public static class ExternalLinks
 {
     public const string Website = "https://openpdfstudio.github.io/";
     public const string Repository = "https://github.com/younisiqbal/OpenPdfStudio";
+    public const string LatestRelease = Repository + "/releases/latest";
     public const string NewIssue = Repository + "/issues/new";
     public const string License = Repository + "/blob/main/LICENSE";
 

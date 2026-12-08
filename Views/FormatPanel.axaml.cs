@@ -18,14 +18,19 @@ public partial class FormatPanel : UserControl
             if (DataContext is FormatPanelViewModel vm && FontCombo.SelectedItem is AnnotationFont font)
                 vm.SetFontCommand.Execute(font);
         };
+        PageFontCombo.SelectionChanged += (_, _) =>
+        {
+            if (DataContext is FormatPanelViewModel { IsSyncing: false } vm && PageFontCombo.SelectedItem is string font)
+                vm.SetPageFontCommand.Execute(font);
+        };
         SizeCombo.SelectionChanged += (_, _) =>
         {
-            if (DataContext is FormatPanelViewModel vm && SizeCombo.SelectedItem is double size)
+            if (DataContext is FormatPanelViewModel { IsSyncing: false } vm && SizeCombo.SelectedItem is double size)
                 vm.SetFontSizeCommand.Execute(size);
         };
         SpacingCombo.SelectionChanged += (_, _) =>
         {
-            if (DataContext is FormatPanelViewModel vm && SpacingCombo.SelectedItem is double spacing)
+            if (DataContext is FormatPanelViewModel { IsSyncing: false } vm && SpacingCombo.SelectedItem is double spacing)
                 vm.SetLineSpacingCommand.Execute(spacing);
         };
     }

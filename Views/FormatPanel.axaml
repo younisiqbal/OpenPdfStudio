@@ -23,7 +23,8 @@
       </DockPanel>
 
       <ScrollViewer HorizontalScrollBarVisibility="Disabled">
-        <StackPanel Margin="12,0,12,16" Spacing="12">
+        <StackPanel Margin="12,0,12,16" Spacing="10">
+          <!-- Foxit-style white preview card for text; note/markup use PreviewFill colour. -->
           <Border Height="64" CornerRadius="4" Background="{Binding PreviewFill}"
                   BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1">
             <Panel>
@@ -58,17 +59,25 @@
             <Slider Minimum="0" Maximum="1" Value="{Binding Opacity}" TickFrequency="0.05" />
           </StackPanel>
 
-          <StackPanel Spacing="6" IsVisible="{Binding ShowTextStyle}">
+          <!-- Foxit Text Style: font, swatches+size, B/I/U | align, line spacing. -->
+          <StackPanel Spacing="8" IsVisible="{Binding ShowTextStyle}">
             <TextBlock Text="Text Style" FontWeight="SemiBold" FontSize="12" />
-            <ComboBox x:Name="FontCombo" ItemsSource="{Binding Fonts}" SelectedItem="{Binding Font}" HorizontalAlignment="Stretch">
+            <ComboBox x:Name="FontCombo" ItemsSource="{Binding Fonts}" SelectedItem="{Binding Font}"
+                      HorizontalAlignment="Stretch" MinHeight="30"
+                      IsVisible="{Binding ShowFontChoice}">
               <ComboBox.ItemTemplate>
                 <DataTemplate x:DataType="models:AnnotationFont">
                   <TextBlock Text="{Binding}" />
                 </DataTemplate>
               </ComboBox.ItemTemplate>
             </ComboBox>
-            <DockPanel>
-              <ComboBox x:Name="SizeCombo" DockPanel.Dock="Right" Width="72" ItemsSource="{Binding Sizes}" SelectedItem="{Binding FontSize}" />
+            <ComboBox x:Name="PageFontCombo" ItemsSource="{Binding PageFonts}" SelectedItem="{Binding PageFont}"
+                      HorizontalAlignment="Stretch" MinHeight="30"
+                      IsVisible="{Binding ShowPageFontChoice}" />
+            <DockPanel LastChildFill="True">
+              <ComboBox x:Name="SizeCombo" DockPanel.Dock="Right" Width="64" MinHeight="30" Margin="6,0,0,0"
+                        ItemsSource="{Binding Sizes}" SelectedItem="{Binding FontSize}"
+                        VerticalAlignment="Top" />
               <UniformGrid x:Name="TextColorGrid" Columns="8" />
             </DockPanel>
             <StackPanel Orientation="Horizontal" Spacing="2">
@@ -78,29 +87,36 @@
               <Button Classes="icon" Classes.active="{Binding Italic}" Command="{Binding ToggleItalicCommand}" ToolTip.Tip="Italic">
                 <TextBlock Text="I" FontStyle="Italic" />
               </Button>
-              <Button Classes="icon" Classes.active="{Binding Underline}" Command="{Binding ToggleUnderlineCommand}" ToolTip.Tip="Underline">
+              <Button Classes="icon" Classes.active="{Binding Underline}" Command="{Binding ToggleUnderlineCommand}" ToolTip.Tip="Underline"
+                      IsVisible="{Binding ShowTextExtras}">
                 <TextBlock Text="U" TextDecorations="Underline" />
               </Button>
-              <Button Classes="icon" Classes.active="{Binding Strikethrough}" Command="{Binding ToggleStrikethroughCommand}" ToolTip.Tip="Strikethrough">
+              <Button Classes="icon" Classes.active="{Binding Strikethrough}" Command="{Binding ToggleStrikethroughCommand}" ToolTip.Tip="Strikethrough"
+                      IsVisible="{Binding ShowStrikethrough}">
                 <TextBlock Text="S" TextDecorations="Strikethrough" />
               </Button>
-              <Border Width="1" Margin="4,2" Background="{DynamicResource HairlineBrush}" />
+              <Border Width="1" Height="18" Margin="4,2" VerticalAlignment="Center"
+                      Background="{DynamicResource HairlineBrush}" IsVisible="{Binding ShowTextExtras}" />
               <Button Classes="icon" Classes.active="{Binding IsAlignLeft}" Command="{Binding SetAlignCommand}"
+                      IsVisible="{Binding ShowTextExtras}"
                       CommandParameter="{x:Static models:AnnotationTextAlign.Left}" ToolTip.Tip="Align left">
                 <PathIcon Data="{StaticResource AlignLeftIcon}" />
               </Button>
               <Button Classes="icon" Classes.active="{Binding IsAlignCenter}" Command="{Binding SetAlignCommand}"
+                      IsVisible="{Binding ShowTextExtras}"
                       CommandParameter="{x:Static models:AnnotationTextAlign.Center}" ToolTip.Tip="Align centre">
                 <PathIcon Data="{StaticResource AlignCenterIcon}" />
               </Button>
               <Button Classes="icon" Classes.active="{Binding IsAlignRight}" Command="{Binding SetAlignCommand}"
+                      IsVisible="{Binding ShowTextExtras}"
                       CommandParameter="{x:Static models:AnnotationTextAlign.Right}" ToolTip.Tip="Align right">
                 <PathIcon Data="{StaticResource AlignRightIcon}" />
               </Button>
             </StackPanel>
-            <DockPanel>
+            <DockPanel IsVisible="{Binding ShowTextExtras}" Margin="0,2,0,0">
               <TextBlock Text="Line spacing" FontSize="11" Opacity="0.75" VerticalAlignment="Center" />
-              <ComboBox x:Name="SpacingCombo" HorizontalAlignment="Right" Width="80" ItemsSource="{Binding Spacings}" SelectedItem="{Binding LineSpacing}" />
+              <ComboBox x:Name="SpacingCombo" HorizontalAlignment="Right" Width="80" MinHeight="28"
+                        ItemsSource="{Binding Spacings}" SelectedItem="{Binding LineSpacing}" />
             </DockPanel>
           </StackPanel>
 

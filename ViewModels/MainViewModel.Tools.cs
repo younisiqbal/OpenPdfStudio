@@ -5,18 +5,126 @@ using System.Linq;
 using System.Threading.Tasks;
 using CommunityToolkit.Mvvm.Input;
 using OpenPdfStudio.Services;
+using OpenPdfStudio.Services.Ocr;
 using OpenPdfStudio.Services.Pdf;
 
 namespace OpenPdfStudio.ViewModels;
 
-/// <summary>Page tools: organize, split, and merge.</summary>
+/// <summary>Page tools: organize, split, merge, and image to PDF.</summary>
 public partial class MainViewModel
 {
+    private bool _isImageToPdf;
+
+    /// <summary>Asks for one or more image files. Returns null on cancel.</summary>
+    public Func<Task<IReadOnlyList<string>?>>? PickImagesAsync { get; set; }
+
+    /// <summary>Shows Image to PDF options. Returns null on cancel, otherwise whether OCR is on.</summary>
+    public Func<Task<bool?>>? ShowImageToPdfOptionsAsync { get; set; }
+
     [RelayCommand]
     private async Task OrganizePages()
     {
         if (await EnsureActiveDocumentAsync() is { } document)
             document.EnterOrganize();
+    }
+
+    [RelayCommand]
+    private async Task ImageToPdf()
+    {
+        if (_isImageToPdf || PickImagesAsync is null || PickSavePathAsync is null)
+            return;
+
+        if (await PickImagesAsync() is not { Count: > 0 } images)
+        {
+            Status = "Image to PDF cancelled";
+            return;
+        }
+
+        var useOcr = ViewerPreferences.ImageToPdfUseOcr;
+        if (ShowImageToPdfOptionsAsync is not null)
+        {
+            if (await ShowImageToPdfOptionsAsync() is not { } chosen)
+            {
+                Status = "Image to PDF cancelled";
+                return;
+            }
+
+            useOcr = chosen;
+        }
+
+        var first = Path.GetFullPath(images[0]);
+        var suggested = Path.Combine(
+            Path.GetDirectoryName(first) ?? Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+            images.Count == 1
+                ? Path.GetFileNameWithoutExtension(first) + ".pdf"
+                : "Images.pdf");
+
+        if (await PickSavePathAsync(suggested, SaveFileType.Pdf) is not { Length: > 0 } picked)
+        {
+            Status = "Image to PDF cancelled";
+            return;
+        }
+
+        var target = Path.GetFullPath(picked);
+        var name = Path.GetFileName(target);
+        if (Documents.Any(d => string.Equals(d.FilePath, target, StringComparison.OrdinalIgnoreCase)))
+        {
+            Status = "Image to PDF cancelled";
+            await ShowError("Could not create PDF",
+                $"\"{name}\" is open in a tab. Close it first, or pick a different name.");
+            return;
+        }
+
+        IOcrEngine? engine = null;
+        if (useOcr)
+        {
+            try
+            {
+                engine = OcrEngineCatalog.GetActive();
+            }
+            catch (Exception ex)
+            {
+                await ShowError("Could not create PDF", ex.Message);
+                return;
+            }
+        }
+
+        _isImageToPdf = true;
+        try
+        {
+            var progress = new Progress<(int Done, int Total, string Phase)>(p =>
+            {
+                if (p.Done >= p.Total || p.Phase == "write")
+                {
+                    Status = $"Writing {name}...";
+                    return;
+                }
+
+                Status = p.Phase == "ocr"
+                    ? $"OCR page {p.Done + 1} of {p.Total}..."
+                    : $"Reading image {p.Done + 1} of {p.Total}...";
+            });
+
+            Status = useOcr
+                ? $"OCR page 1 of {images.Count}..."
+                : $"Reading image 1 of {images.Count}...";
+            await ImagePdfBuilder.BuildAsync(images, target, useOcr, engine, progress);
+        }
+        catch (Exception ex)
+        {
+            Status = "Image to PDF failed";
+            await ShowError("Could not create PDF", ex.Message);
+            return;
+        }
+        finally
+        {
+            _isImageToPdf = false;
+        }
+
+        await OpenPathAsync(target);
+        Status = useOcr
+            ? $"Created {name} from {images.Count} image{(images.Count == 1 ? "" : "s")} (OCR)"
+            : $"Created {name} from {images.Count} image{(images.Count == 1 ? "" : "s")}";
     }
 
     /// <summary>Writes the organized page list into the PDF and replaces the tab's view. Returns false on failure.</summary>

@@ -2,6 +2,23 @@
 
 All notable changes to OpenPdfStudio are listed here.
 
+## [0.6.0] - 2026-12-08
+
+### Convert and OCR
+
+- Create a PDF from images (PNG, JPEG, BMP, GIF, WebP) from Home, the Home tab, or File > Create PDF from Images
+- Optional OCR embeds invisible text so image PDFs are searchable; Tesseract is the default, with Enhanced (PaddleOCR) installable from Settings on Windows
+
+### Editing and annotations
+
+- Edit Text tool for in-place page text edits, with Liberation fonts bundled for reliable embedding
+- Draw shapes (rectangle, oval, polygon, cloud, arrow, line, polyline, arc) and pencil ink as PDF annotations
+- Format panel and undo coverage for the new annotation kinds
+
+### Updates
+
+- Check for updates from Help or File; daily silent check against GitHub Releases, with a Windows setup path when a newer build is available
+
 ## [0.5.0] - 2026-11-13
 
 ### Compare

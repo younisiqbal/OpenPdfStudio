@@ -15,6 +15,7 @@ public sealed partial class PdfDocumentSession
 {
     private const int PageObjectImage = 3;
     private const int FontFlagItalic = 0x40;
+    private const int FontFlagForceBold = 0x40000;
     private const int BoldWeight = 600;
     private const int BitmapFormatGray = 1;
     private const int BitmapFormatBgr = 2;
@@ -118,20 +119,22 @@ public sealed partial class PdfDocumentSession
         }
 
         var weight = fpdf_text.FPDFTextGetFontWeight(text.Text, index);
-        var bold = weight >= BoldWeight || raw.Contains("Bold", StringComparison.OrdinalIgnoreCase)
-                                        || raw.Contains("Black", StringComparison.OrdinalIgnoreCase)
-                                        || raw.Contains("Heavy", StringComparison.OrdinalIgnoreCase);
-        var italic = (flags & FontFlagItalic) != 0 || raw.Contains("Italic", StringComparison.OrdinalIgnoreCase)
-                                                  || raw.Contains("Oblique", StringComparison.OrdinalIgnoreCase);
+        var bold = weight >= BoldWeight
+                   || (flags & FontFlagForceBold) != 0
+                   || PdfFlowLayout.NameImpliesBold(raw);
+        var italic = (flags & FontFlagItalic) != 0 || PdfFlowLayout.NameImpliesItalic(raw);
 
         uint r = 0, g = 0, b = 0, a = 0;
         var color = fpdf_text.FPDFTextGetFillColor(text.Text, index, ref r, ref g, ref b, ref a) != 0
             ? (int)((r << 16) | (g << 8) | b)
             : 0;
 
+        // Prefer a Kind guessed from the raw face when CleanFontName collapsed to Embedded.
+        var kindFlags = flags;
+        var kindName = string.Equals(family, "Embedded", StringComparison.OrdinalIgnoreCase) ? raw : family;
         var style = new PdfFlowRunStyle(family, Math.Round(size * 2) / 2, bold, italic, color)
         {
-            Kind = PdfFlowLayout.GuessFontKind(family, flags)
+            Kind = PdfFlowLayout.GuessFontKind(kindName, kindFlags)
         };
         if (styles.TryGetValue(style, out var shared))
             return shared;

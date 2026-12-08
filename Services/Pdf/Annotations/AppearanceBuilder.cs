@@ -143,6 +143,131 @@ internal static class AppearanceBuilder
         return w.ToString();
     }
 
+    /// <summary>Appearance stream for rectangles, ovals, lines, polygons, clouds, arcs and pencil ink.</summary>
+    public static string BuildShape(PdfAnnotation annotation, PdfDocumentSession.PageSpaceMap map)
+    {
+        var style = annotation.Style;
+        var stroke = style.BorderColor ?? style.Color;
+        var width = Math.Max(0.5, style.BorderWidth);
+        var w = new ContentWriter(map);
+        w.BeginOpacity(style.Opacity);
+        w.Op("1 j 1 J");
+        w.SetStroke(stroke);
+        w.LineWidth(width);
+
+        switch (annotation.Kind)
+        {
+            case AnnotationKind.Rectangle:
+                PathRect(w, annotation.Bounds, style);
+                break;
+            case AnnotationKind.Oval:
+                PathOval(w, annotation.Bounds, style);
+                break;
+            case AnnotationKind.Polygon:
+                PathPolygon(w, annotation.Points, style, close: true);
+                break;
+            case AnnotationKind.Cloud:
+                PathPolygon(w, ShapeGeometry.CloudOutline(annotation.Points.Count >= 3
+                    ? annotation.Points
+                    : ShapeGeometry.RectPoints(annotation.Bounds)), style, close: true);
+                break;
+            case AnnotationKind.Line:
+            case AnnotationKind.PolyLine:
+            case AnnotationKind.Arc:
+            case AnnotationKind.Pencil:
+                PathOpen(w, annotation.Points);
+                break;
+            case AnnotationKind.Arrow:
+                PathOpen(w, annotation.Points);
+                if (annotation.Points.Count >= 2)
+                    DrawArrowHead(w, annotation.Points[^2], annotation.Points[^1], width);
+                break;
+            default:
+                PathRect(w, annotation.Bounds, style);
+                break;
+        }
+
+        w.EndOpacity(style.Opacity);
+        return w.ToString();
+    }
+
+    private static void PathRect(ContentWriter w, Rect bounds, AnnotationStyle style)
+    {
+        w.Rect(bounds.Deflate(style.BorderWidth / 2));
+        PaintClosed(w, style);
+    }
+
+    private static void PathOval(ContentWriter w, Rect bounds, AnnotationStyle style)
+    {
+        var r = bounds.Deflate(style.BorderWidth / 2);
+        var kappa = 0.5522847498;
+        var cx = r.Center.X;
+        var cy = r.Center.Y;
+        var rx = r.Width / 2;
+        var ry = r.Height / 2;
+        var ox = rx * kappa;
+        var oy = ry * kappa;
+        w.MoveTo(new Point(cx + rx, cy));
+        w.CurveTo(new Point(cx + rx, cy + oy), new Point(cx + ox, cy + ry), new Point(cx, cy + ry));
+        w.CurveTo(new Point(cx - ox, cy + ry), new Point(cx - rx, cy + oy), new Point(cx - rx, cy));
+        w.CurveTo(new Point(cx - rx, cy - oy), new Point(cx - ox, cy - ry), new Point(cx, cy - ry));
+        w.CurveTo(new Point(cx + ox, cy - ry), new Point(cx + rx, cy - oy), new Point(cx + rx, cy));
+        w.Op("h");
+        PaintClosed(w, style);
+    }
+
+    private static void PathPolygon(ContentWriter w, IReadOnlyList<Point> points, AnnotationStyle style, bool close)
+    {
+        if (points.Count == 0)
+            return;
+        w.MoveTo(points[0]);
+        for (var i = 1; i < points.Count; i++)
+            w.LineTo(points[i]);
+        if (close)
+            w.Op("h");
+        PaintClosed(w, style);
+    }
+
+    private static void PathOpen(ContentWriter w, IReadOnlyList<Point> points)
+    {
+        if (points.Count < 2)
+            return;
+        w.MoveTo(points[0]);
+        for (var i = 1; i < points.Count; i++)
+            w.LineTo(points[i]);
+        w.Op("S");
+    }
+
+    private static void PaintClosed(ContentWriter w, AnnotationStyle style)
+    {
+        if (style.FillColor is { } fill)
+        {
+            w.SetFill(fill);
+            w.Op("B");
+        }
+        else
+        {
+            w.Op("S");
+        }
+    }
+
+    private static void DrawArrowHead(ContentWriter w, Point from, Point tip, double strokeWidth)
+    {
+        var delta = tip - from;
+        var len = Math.Sqrt(delta.X * delta.X + delta.Y * delta.Y);
+        if (len < 0.1)
+            return;
+        var dir = new Vector(delta.X / len, delta.Y / len);
+        var size = Math.Max(6, strokeWidth * 4);
+        var back = tip - dir * size;
+        var ortho = new Vector(-dir.Y, dir.X) * (size * 0.45);
+        w.MoveTo(tip);
+        w.LineTo(back + ortho);
+        w.LineTo(back - ortho);
+        w.Op("h");
+        w.Op("f");
+    }
+
     private static bool WriteGlyph(ContentWriter w, FpdfFontT font, char c, Point origin, double size)
     {
         if (char.IsWhiteSpace(c))

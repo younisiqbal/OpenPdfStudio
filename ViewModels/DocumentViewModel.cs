@@ -137,7 +137,7 @@ public partial class DocumentViewModel : ViewModelBase, IDisposable
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsHandTool), nameof(IsSelectTool), nameof(IsSelectAnnotationTool), nameof(IsAnySelectTool),
-        nameof(IsSnapshotTool))]
+        nameof(IsSnapshotTool), nameof(IsEditTextTool))]
     private ViewerTool _tool = ViewerTool.Hand;
 
     [ObservableProperty]
@@ -182,6 +182,7 @@ public partial class DocumentViewModel : ViewModelBase, IDisposable
     public bool IsSelectTool => Tool == ViewerTool.Select;
     public bool IsAnySelectTool => Tool is ViewerTool.Select or ViewerTool.SelectAnnotation;
     public bool IsSnapshotTool => Tool == ViewerTool.Snapshot;
+    public bool IsEditTextTool => Tool == ViewerTool.EditText;
     public int SelectionPageIndex => _selection?.PageIndex ?? -1;
 
     [RelayCommand]
@@ -1014,6 +1015,9 @@ public partial class DocumentViewModel : ViewModelBase, IDisposable
     /// <summary>Writes the document to <paramref name="path"/> and makes it this tab's file.</summary>
     public async Task SaveToAsync(string path)
     {
+        if (IsEditingPageText)
+            await CommitPageTextAsync();
+
         var previousPath = FilePath;
         await _session.SaveAsync(path);
         FilePath = _session.FilePath;

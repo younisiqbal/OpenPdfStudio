@@ -36,6 +36,8 @@ public partial class DocumentView : UserControl
     private AnnotationViewModel? _markupBarAnnotation;
 
     private bool _isPanning;
+    private bool _textDragging;
+    private bool _textResizing;
     private Point _panStart;
     private Vector _panStartOffset;
 
@@ -59,6 +61,17 @@ public partial class DocumentView : UserControl
     private int _boxPageIndex = -1;
     private Point _boxStart;
     private Point _boxCurrent;
+
+    private bool _isVertexDrawing;
+    private int _vertexPageIndex = -1;
+    private readonly List<Point> _vertices = new();
+
+    private bool _isInking;
+    private int _inkPageIndex = -1;
+    private readonly List<Point> _inkPoints = new();
+
+    private bool _isErasing;
+    private int _erasePageIndex = -1;
 
     private bool _isMovingAnnotation;
     private bool _isResizingAnnotation;
@@ -152,8 +165,12 @@ public partial class DocumentView : UserControl
         MarkupMiniBarHost.RemoveClicked += () => _ = RemoveMarkupFromBarAsync();
         MarkupMiniBarHost.CopyClicked += () =>
         {
-            if (_markupBarAnnotation is { } markup)
-                _ = _vm?.CopyMarkupTextAsync(markup);
+            if (_markupBarAnnotation is not { } markup || _vm is null)
+                return;
+            if (markup.Model.IsShape)
+                _ = _vm.DuplicateAnnotationAsync(markup);
+            else
+                _ = _vm.CopyMarkupTextAsync(markup);
         };
         MarkupMiniBarHost.CommentClicked += () => _ = AddNoteFromMarkupBarAsync();
         MarkupMiniBarHost.ColorPicked += color =>
@@ -162,7 +179,11 @@ public partial class DocumentView : UserControl
             if (_vm is null || _markupBarAnnotation is not { } target)
                 return;
             _ = _vm.PatchStyleAsync(
-                style => target.Model.IsMarkup ? style with { Color = color } : style with { TextColor = color },
+                style => target.Model.IsShape
+                    ? style with { Color = color, BorderColor = color }
+                    : target.Model.IsMarkup
+                        ? style with { Color = color }
+                        : style with { TextColor = color },
                 target: target);
         };
         MarkupMiniBarHost.PointerEntered += (_, _) => _markupHideTimer.Stop();
@@ -176,6 +197,21 @@ public partial class DocumentView : UserControl
 
         DataContextChanged += OnDataContextChanged;
         AddHandler(KeyDownEvent, OnKeyDown, RoutingStrategies.Tunnel);
+        AddHandler(TextInputEvent, OnPageTextInput, RoutingStrategies.Tunnel);
+        GotFocus += OnDocumentGotFocus;
+        LostFocus += OnDocumentLostFocus;
+    }
+
+    private void OnDocumentGotFocus(object? sender, RoutedEventArgs e) =>
+        SetPageTextCaretActive(_vm?.IsEditingPageText == true);
+
+    private void OnDocumentLostFocus(object? sender, RoutedEventArgs e) =>
+        SetPageTextCaretActive(false);
+
+    private void SetPageTextCaretActive(bool active)
+    {
+        foreach (var overlay in this.GetVisualDescendants().OfType<PageTextOverlay>())
+            overlay.SetCaretActive(active);
     }
 
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
@@ -268,6 +304,9 @@ public partial class DocumentView : UserControl
                 break;
             case nameof(DocumentViewModel.Tool):
             case nameof(DocumentViewModel.AnnotationTool):
+                if (_isVertexDrawing)
+                    CancelVertexDrawing();
+                ClearDraft();
                 ResetTextHover();
                 HidePopup();
                 UpdateCursor();
@@ -286,6 +325,10 @@ public partial class DocumentView : UserControl
                 break;
             case nameof(DocumentViewModel.IsRulerVisible):
                 Dispatcher.UIThread.Post(UpdateRulers, DispatcherPriority.Background);
+                break;
+            case nameof(DocumentViewModel.IsEditingPageText) when _vm is not null:
+                SetPageTextCaretActive(_vm.IsEditingPageText && IsKeyboardFocusWithin);
+                UpdateCursor();
                 break;
             case nameof(DocumentViewModel.LayoutMode) when _vm is not null:
                 HidePopup();
@@ -310,7 +353,9 @@ public partial class DocumentView : UserControl
             cursor = AppCursors.MarkupHover;
         else if (_vm.IsHighlightTool)
             cursor = AppCursors.HighlighterFor(ViewerPreferences.GetAnnotationStyle(AnnotationKind.Highlight).Color);
-        else if (_vm.IsTypewriterTool || _vm.IsMarkupTool || _isSelecting)
+        else if (_textResizing || (_vm.IsEditingPageText && !_textDragging && IsOverPageTextResizeGrip()))
+            cursor = new Cursor(StandardCursorType.SizeWestEast);
+        else if (_vm.IsTypewriterTool || _vm.IsMarkupTool || _vm.IsEditTextTool || _vm.IsEditingPageText || _isSelecting)
             cursor = AppCursors.Ibeam;
         else if (_vm.HasAnnotationTool || _vm.IsSelectAnnotationTool || _vm.IsSnapshotTool || _isBoxing || _isMovingAnnotation || _isResizingAnnotation)
             cursor = new Cursor(StandardCursorType.Cross);
@@ -323,6 +368,15 @@ public partial class DocumentView : UserControl
 
         if (!ReferenceEquals(PageScroller.Cursor, cursor))
             PageScroller.Cursor = cursor;
+    }
+
+    private bool IsOverPageTextResizeGrip()
+    {
+        if (_vm is not { IsEditingPageText: true, EditingPageIndex: >= 0 } vm)
+            return false;
+        if (ToPagePoint(vm.EditingPageIndex, _lastPointer, clamp: false) is not { } point)
+            return false;
+        return vm.HitPageTextEdge(point) != DocumentViewModel.PageTextEdge.None;
     }
 
     private void ResetTextHover()
@@ -702,6 +756,41 @@ public partial class DocumentView : UserControl
         var hit = HitTestPage(position);
         var add = e.KeyModifiers.HasFlag(KeyModifiers.Control);
 
+        if (_vm.IsEditingPageText)
+        {
+            // Prefer grip resize over caret/selection. Use ToPagePoint (same as the resize
+            // cursor) so grips still win when the pointer is slightly outside the page surface
+            // — HitTestPage rejects those points and would fall through to selection.
+            if (_vm.EditingPageIndex >= 0
+                && ToPagePoint(_vm.EditingPageIndex, position, clamp: false) is { } edgePoint
+                && _vm.BeginPageTextResize(edgePoint))
+            {
+                _textResizing = true;
+                e.Pointer.Capture(PageScroller);
+            }
+            else if (hit is { } caretHit && _vm.ContainsPageText(caretHit.Page.Index, caretHit.PointInPoints))
+            {
+                _textDragging = true;
+                _vm.PlacePageTextCaret(caretHit.PointInPoints, e.KeyModifiers.HasFlag(KeyModifiers.Shift));
+                e.Pointer.Capture(PageScroller);
+            }
+            else
+            {
+                _ = _vm.CommitPageTextAsync();
+            }
+
+            e.Handled = true;
+            return;
+        }
+
+        if (_vm.IsEditTextTool)
+        {
+            if (hit is { } editHit)
+                _ = _vm.BeginPageTextAsync(editHit.Page.Index, editHit.PointInPoints);
+            e.Handled = true;
+            return;
+        }
+
         if (_vm.HasAnnotationTool)
         {
             HandleAnnotationToolPress(e, position, hit);
@@ -777,6 +866,13 @@ public partial class DocumentView : UserControl
             return;
         }
 
+        if (e.ClickCount >= 2 && _vm.IsSelectTool)
+        {
+            _ = _vm.BeginPageTextAsync(hit.Value.Page.Index, hit.Value.PointInPoints);
+            e.Handled = true;
+            return;
+        }
+
         _isSelecting = true;
         _selectionPageIndex = hit.Value.Page.Index;
         _vm.BeginSelection(_selectionPageIndex, hit.Value.PointInPoints);
@@ -818,6 +914,34 @@ public partial class DocumentView : UserControl
             _vm.BeginSelection(_selectionPageIndex, pageHit.PointInPoints);
             e.Pointer.Capture(PageScroller);
             e.Handled = true;
+            return;
+        }
+
+        if (_vm.IsDragShapeTool)
+        {
+            BeginShapeBox(e, pageHit);
+            e.Handled = true;
+            return;
+        }
+
+        if (_vm.IsVertexShapeTool)
+        {
+            HandleVertexPress(e, pageHit);
+            e.Handled = true;
+            return;
+        }
+
+        if (_vm.IsInkTool)
+        {
+            BeginInk(e, pageHit);
+            e.Handled = true;
+            return;
+        }
+
+        if (_vm.IsEraserTool)
+        {
+            BeginErase(e, pageHit);
+            e.Handled = true;
         }
     }
 
@@ -829,6 +953,148 @@ public partial class DocumentView : UserControl
         _boxStart = _boxCurrent = hit.PointInPoints;
         hit.Page.DraftRect = new Rect(_boxStart, new Size(1, 1));
         e.Pointer.Capture(PageScroller);
+    }
+
+    private void BeginShapeBox(PointerPressedEventArgs e, (PdfPageViewModel Page, Point PointInPoints) hit)
+    {
+        ClearDraft(hit.Page);
+        _isBoxing = true;
+        _boxPageIndex = hit.Page.Index;
+        _boxStart = _boxCurrent = hit.PointInPoints;
+        var kind = _vm!.AnnotationTool.Kind();
+        hit.Page.DraftKind = kind;
+        if (kind is AnnotationKind.Line or AnnotationKind.Arrow)
+        {
+            hit.Page.DraftPoints = [_boxStart, _boxCurrent];
+            hit.Page.DraftRect = null;
+        }
+        else
+        {
+            hit.Page.DraftRect = new Rect(_boxStart, new Size(1, 1));
+            hit.Page.DraftPoints = null;
+        }
+
+        e.Pointer.Capture(PageScroller);
+    }
+
+    private void HandleVertexPress(PointerPressedEventArgs e, (PdfPageViewModel Page, Point PointInPoints) hit)
+    {
+        if (_isVertexDrawing && _vertexPageIndex != hit.Page.Index)
+            CancelVertexDrawing();
+
+        if (!_isVertexDrawing)
+        {
+            ClearDraft(hit.Page);
+            _isVertexDrawing = true;
+            _vertexPageIndex = hit.Page.Index;
+            _vertices.Clear();
+            hit.Page.DraftKind = _vm!.AnnotationTool.Kind();
+        }
+
+        if (e.ClickCount >= 2)
+        {
+            FinishVertexDrawing();
+            return;
+        }
+
+        _vertices.Add(hit.PointInPoints);
+        UpdateVertexDraft(hit.PointInPoints);
+        e.Pointer.Capture(PageScroller);
+
+        if (_vm!.AnnotationTool == AnnotationTool.Arc && _vertices.Count >= 3)
+            FinishVertexDrawing();
+    }
+
+    private void BeginInk(PointerPressedEventArgs e, (PdfPageViewModel Page, Point PointInPoints) hit)
+    {
+        ClearDraft(hit.Page);
+        _isInking = true;
+        _inkPageIndex = hit.Page.Index;
+        _inkPoints.Clear();
+        _inkPoints.Add(hit.PointInPoints);
+        hit.Page.DraftKind = AnnotationKind.Pencil;
+        hit.Page.DraftPoints = _inkPoints.ToList();
+        e.Pointer.Capture(PageScroller);
+    }
+
+    private void BeginErase(PointerPressedEventArgs e, (PdfPageViewModel Page, Point PointInPoints) hit)
+    {
+        _isErasing = true;
+        _erasePageIndex = hit.Page.Index;
+        var radius = EraserRadius(hit.Page);
+        _ = _vm!.EraseAtAsync(hit.Page.Index, hit.PointInPoints, radius);
+        e.Pointer.Capture(PageScroller);
+    }
+
+    private double EraserRadius(PdfPageViewModel page)
+    {
+        var width = ViewerPreferences.GetAnnotationStyle(AnnotationKind.Pencil).BorderWidth;
+        return Math.Max(6, width * 3);
+    }
+
+    private void ClearDraft(PdfPageViewModel? page = null)
+    {
+        if (page is not null)
+        {
+            page.DraftRect = null;
+            page.DraftPoints = null;
+            page.DraftKind = null;
+            return;
+        }
+
+        if (_vm is null)
+            return;
+        foreach (var p in _vm.Pages)
+        {
+            p.DraftRect = null;
+            p.DraftPoints = null;
+            p.DraftKind = null;
+        }
+    }
+
+    private void UpdateVertexDraft(Point? cursor = null)
+    {
+        if (_vm is null || _vertexPageIndex < 0 || _vertexPageIndex >= _vm.Pages.Count)
+            return;
+
+        var page = _vm.Pages[_vertexPageIndex];
+        var draft = _vertices.ToList();
+        if (cursor is { } c && (draft.Count == 0 || draft[^1] != c))
+            draft.Add(c);
+        page.DraftPoints = draft;
+        page.DraftKind = _vm.AnnotationTool.Kind();
+        page.DraftRect = null;
+    }
+
+    private void CancelVertexDrawing()
+    {
+        if (_vertexPageIndex >= 0 && _vm is not null && _vertexPageIndex < _vm.Pages.Count)
+            ClearDraft(_vm.Pages[_vertexPageIndex]);
+        _isVertexDrawing = false;
+        _vertexPageIndex = -1;
+        _vertices.Clear();
+    }
+
+    private void FinishVertexDrawing()
+    {
+        if (_vm is null || !_isVertexDrawing || _vertexPageIndex < 0)
+            return;
+
+        var pageIndex = _vertexPageIndex;
+        var kind = _vm.AnnotationTool.Kind();
+        var points = _vertices.ToList();
+        CancelVertexDrawing();
+
+        if (kind is null)
+            return;
+
+        var min = kind is AnnotationKind.PolyLine or AnnotationKind.Arc ? 2 : 3;
+        if (kind == AnnotationKind.Arc)
+            min = 3;
+        if (points.Count < min)
+            return;
+
+        _ = _vm.AddAnnotationAsync(_vm.CreateVertexShape(kind.Value, pageIndex, points));
     }
 
     private void BeginAnnotationDrag(AnnotationViewModel annotation, Point point, AnnotationHandle handle)
@@ -891,15 +1157,69 @@ public partial class DocumentView : UserControl
             return;
         }
 
+        if (_textResizing && _vm.IsEditingPageText && _vm.EditingPageIndex >= 0
+            && ToPagePoint(_vm.EditingPageIndex, position, clamp: true) is { } resizePoint)
+        {
+            _vm.ResizePageText(resizePoint);
+            e.Handled = true;
+            return;
+        }
+
+        if (_textDragging && _vm.IsEditingPageText && _vm.EditingPageIndex >= 0
+            && ToPagePoint(_vm.EditingPageIndex, position, clamp: true) is { } textPoint)
+        {
+            _vm.PlacePageTextCaret(textPoint, extend: true);
+            e.Handled = true;
+            return;
+        }
+
         if (_isBoxing && _boxPageIndex >= 0)
         {
             if (ToPagePoint(_boxPageIndex, position, clamp: true) is { } point)
             {
                 _boxCurrent = point;
                 var page = _vm.Pages[_boxPageIndex];
-                page.DraftRect = NormalizeDraft(_boxStart, _boxCurrent);
+                var kind = page.DraftKind ?? _vm.AnnotationTool.Kind();
+                if (kind is AnnotationKind.Line or AnnotationKind.Arrow)
+                {
+                    page.DraftPoints = [_boxStart, _boxCurrent];
+                    page.DraftRect = null;
+                }
+                else
+                {
+                    page.DraftRect = NormalizeDraft(_boxStart, _boxCurrent);
+                    if (kind is AnnotationKind.Rectangle or AnnotationKind.Oval)
+                        page.DraftPoints = null;
+                }
             }
 
+            e.Handled = true;
+            return;
+        }
+
+        if (_isInking && _inkPageIndex >= 0 && ToPagePoint(_inkPageIndex, position, clamp: true) is { } inkPoint)
+        {
+            if (_inkPoints.Count == 0 || Dist(_inkPoints[^1], inkPoint) >= 0.75)
+            {
+                _inkPoints.Add(inkPoint);
+                _vm.Pages[_inkPageIndex].DraftPoints = _inkPoints.ToList();
+            }
+
+            e.Handled = true;
+            return;
+        }
+
+        if (_isErasing && _erasePageIndex >= 0 && ToPagePoint(_erasePageIndex, position, clamp: true) is { } erasePoint)
+        {
+            var page = _vm.Pages[_erasePageIndex];
+            _ = _vm.EraseAtAsync(_erasePageIndex, erasePoint, EraserRadius(page));
+            e.Handled = true;
+            return;
+        }
+
+        if (_isVertexDrawing && _vertexPageIndex >= 0 && ToPagePoint(_vertexPageIndex, position, clamp: true) is { } vertexCursor)
+        {
+            UpdateVertexDraft(vertexCursor);
             e.Handled = true;
             return;
         }
@@ -927,12 +1247,40 @@ public partial class DocumentView : UserControl
         if (_vm.IsHandTool && !_vm.HasAnnotationTool)
             ProbeTextUnderPointer(position);
 
+        if (_vm.IsEditingPageText)
+            UpdateCursor();
+
         UpdatePopupHover(position);
         UpdateMarkupHover(position);
     }
 
+    private static double Dist(Point a, Point b)
+    {
+        var dx = a.X - b.X;
+        var dy = a.Y - b.Y;
+        return Math.Sqrt(dx * dx + dy * dy);
+    }
+
     private void OnPagePointerReleased(object? sender, PointerReleasedEventArgs e)
     {
+        if (_textResizing)
+        {
+            _textResizing = false;
+            _vm?.EndPageTextResize();
+            e.Pointer.Capture(null);
+            UpdateCursor();
+            e.Handled = true;
+            return;
+        }
+
+        if (_textDragging)
+        {
+            _textDragging = false;
+            e.Pointer.Capture(null);
+            e.Handled = true;
+            return;
+        }
+
         if (_isPanning)
         {
             _isPanning = false;
@@ -946,14 +1294,55 @@ public partial class DocumentView : UserControl
         {
             var page = _vm.Pages[_boxPageIndex];
             var box = NormalizeDraft(_boxStart, _boxCurrent);
+            var start = _boxStart;
+            var end = _boxCurrent;
+            var pageIndex = _boxPageIndex;
+            var draftKind = page.DraftKind;
             _isBoxing = false;
             e.Pointer.Capture(null);
             e.Handled = true;
-            page.DraftRect = null;
+            ClearDraft(page);
             if (_vm.IsSnapshotTool)
-                _ = _vm.CaptureSnapshotAsync(_boxPageIndex, box);
+                _ = _vm.CaptureSnapshotAsync(pageIndex, box);
             else if (_vm.IsTextboxTool)
-                _ = _vm.AddAnnotationAsync(_vm.CreateTextbox(_boxPageIndex, box), beginEdit: true);
+                _ = _vm.AddAnnotationAsync(_vm.CreateTextbox(pageIndex, box), beginEdit: true);
+            else if (draftKind is AnnotationKind.Line or AnnotationKind.Arrow)
+            {
+                if (Dist(start, end) >= 2)
+                    _ = _vm.AddAnnotationAsync(_vm.CreateLineShape(draftKind.Value, pageIndex, start, end));
+            }
+            else if (draftKind is AnnotationKind.Rectangle or AnnotationKind.Oval
+                     or AnnotationKind.Polygon or AnnotationKind.Cloud)
+            {
+                if (box.Width >= 4 && box.Height >= 4)
+                    _ = _vm.AddAnnotationAsync(_vm.CreateClosedShape(draftKind.Value, pageIndex, box));
+            }
+
+            return;
+        }
+
+        if (_isInking && _vm is not null && _inkPageIndex >= 0)
+        {
+            var page = _vm.Pages[_inkPageIndex];
+            var stroke = _inkPoints.ToList();
+            var pageIndex = _inkPageIndex;
+            _isInking = false;
+            _inkPageIndex = -1;
+            _inkPoints.Clear();
+            e.Pointer.Capture(null);
+            e.Handled = true;
+            ClearDraft(page);
+            if (stroke.Count >= 2 && PathLength(stroke) >= 2)
+                _ = _vm.AddAnnotationAsync(_vm.CreatePencil(pageIndex, stroke));
+            return;
+        }
+
+        if (_isErasing)
+        {
+            _isErasing = false;
+            _erasePageIndex = -1;
+            e.Pointer.Capture(null);
+            e.Handled = true;
             return;
         }
 
@@ -998,14 +1387,91 @@ public partial class DocumentView : UserControl
         UpdateMarkupHover(position);
     }
 
+    private void OnPageTextInput(object? sender, TextInputEventArgs e)
+    {
+        if (_vm is not { IsEditingPageText: true } || string.IsNullOrEmpty(e.Text) || e.Source is TextBox)
+            return;
+
+        var text = e.Text.Replace("\r", "").Replace("\n", "");
+        if (text.Length == 0)
+            return;
+
+        _vm.InsertPageText(text);
+        e.Handled = true;
+    }
+
+    private void HandlePageTextKey(KeyEventArgs e)
+    {
+        if (_vm is null)
+            return;
+
+        var shift = e.KeyModifiers.HasFlag(KeyModifiers.Shift);
+        var control = e.KeyModifiers.HasFlag(KeyModifiers.Control);
+        switch (e.Key)
+        {
+            case Key.Escape:
+                _vm.CancelPageText();
+                break;
+            case Key.Enter:
+                _vm.PageTextEnter(shift);
+                break;
+            case Key.Back:
+                _vm.BackspacePageText();
+                break;
+            case Key.Delete:
+                _vm.DeletePageText();
+                break;
+            case Key.Left:
+                _vm.MovePageTextCaret(-1, shift);
+                break;
+            case Key.Right:
+                _vm.MovePageTextCaret(1, shift);
+                break;
+            case Key.Up:
+                _vm.MovePageTextLine(-1, shift);
+                break;
+            case Key.Down:
+                _vm.MovePageTextLine(1, shift);
+                break;
+            case Key.Home:
+                _vm.HomePageText(shift);
+                break;
+            case Key.End:
+                _vm.EndPageText(shift);
+                break;
+            case Key.A when control:
+                _vm.SelectAllPageText();
+                break;
+            case Key.Z when control:
+            case Key.Y when control:
+                break;
+            default:
+                return;
+        }
+
+        e.Handled = true;
+    }
+
     private void OnKeyDown(object? sender, KeyEventArgs e)
     {
+        if (_vm is { IsEditingPageText: true } && e.Source is not TextBox)
+        {
+            HandlePageTextKey(e);
+            return;
+        }
+
         if (_vm is null || _vm.IsOrganizing || e.KeyModifiers != KeyModifiers.None || e.Source is TextBox)
             return;
 
         switch (e.Key)
         {
             case Key.Escape:
+                if (_isVertexDrawing)
+                {
+                    CancelVertexDrawing();
+                    break;
+                }
+
                 if (_vm.HasAnnotationTool)
                     _vm.AnnotationTool = AnnotationTool.None;
                 else if (_vm.IsSnapshotTool)
@@ -1018,6 +1484,14 @@ public partial class DocumentView : UserControl
                 HidePopup();
                 HideEditors();
                 break;
+            case Key.Enter:
+                if (_isVertexDrawing)
+                {
+                    FinishVertexDrawing();
+                    break;
+                }
+
+                return;
             case Key.Delete:
                 if (_vm.HasSelectedAnnotation && _vm.DeleteSelectedAnnotationsCommand.CanExecute(null))
                     _vm.DeleteSelectedAnnotationsCommand.Execute(null);
@@ -1259,7 +1733,7 @@ public partial class DocumentView : UserControl
         if (_vm is null || _markupBarAnnotation is not { } markup)
             return;
 
-        HideMarkupBar();
+        HideMarkupBar(restoreShape: false);
         var bounds = markup.Model.Bounds;
         var topLeft = new Point(bounds.Right, Math.Max(0, bounds.Top - DocumentViewModel.NoteSize));
         await _vm.AddAnnotationAsync(_vm.CreateNote(markup.PageIndex, topLeft), beginEdit: true);
@@ -1268,6 +1742,12 @@ public partial class DocumentView : UserControl
 
     private void OnMarkupChromeRequested(AnnotationViewModel? annotation)
     {
+        if (annotation?.Model.IsShape == true)
+        {
+            ShowMarkupBar(annotation);
+            return;
+        }
+
         // Markup bar is hover-only: never pin it open after create/select.
         if (annotation is null ||
             _markupBarAnnotation is null ||
@@ -1487,9 +1967,9 @@ public partial class DocumentView : UserControl
         if (HitTestPage(positionInScroller) is { } hit &&
             _vm.HitTestAnnotation(hit.Page.Index, hit.PointInPoints) is { } annotation)
         {
-            if (ShowsMiniBar(annotation))
+            if (ShowsHoverMiniBar(annotation))
                 ShowMarkupBar(annotation);
-            else
+            else if (!IsPinnedShapeBar)
                 StartMarkupHide();
             SetOverExistingAnnotation(true);
             return;
@@ -1512,20 +1992,30 @@ public partial class DocumentView : UserControl
         _markupHideTimer.Stop();
         _markupBarAnnotation = annotation;
         MarkupMiniBarHost.IsVisible = true;
+        MarkupMiniBarHost.SetCopyMode(annotation.Model.IsShape);
         MarkupMiniBarHost.SetColor(MiniBarColor(annotation));
         PositionMarkupMiniBar(annotation);
     }
 
-    private static bool ShowsMiniBar(AnnotationViewModel annotation) =>
+    private bool IsPinnedShapeBar =>
+        MarkupMiniBarHost.IsVisible &&
+        _markupBarAnnotation?.Model.IsShape == true &&
+        _vm?.PrimarySelection == _markupBarAnnotation;
+
+    private static bool ShowsHoverMiniBar(AnnotationViewModel annotation) =>
         annotation.Model.IsMarkup ||
         annotation.Kind is AnnotationKind.Typewriter or AnnotationKind.Textbox;
 
-    private static Color MiniBarColor(AnnotationViewModel annotation) =>
-        annotation.Model.IsMarkup ? annotation.Model.Style.Color : annotation.Model.Style.TextColor;
+    private static Color MiniBarColor(AnnotationViewModel annotation)
+    {
+        if (annotation.Model.IsShape)
+            return annotation.Model.Style.BorderColor ?? annotation.Model.Style.Color;
+        return annotation.Model.IsMarkup ? annotation.Model.Style.Color : annotation.Model.Style.TextColor;
+    }
 
     private void StartMarkupHide()
     {
-        if (MarkupMiniBarHost.IsColorFlyoutOpen)
+        if (MarkupMiniBarHost.IsColorFlyoutOpen || IsPinnedShapeBar)
             return;
         if (MarkupMiniBarHost.IsVisible && !_markupHideTimer.IsEnabled)
             _markupHideTimer.Start();
@@ -1533,16 +2023,18 @@ public partial class DocumentView : UserControl
 
     private void HideMarkupBarIfHoverOnly()
     {
-        if (MarkupMiniBarHost.IsColorFlyoutOpen)
+        if (MarkupMiniBarHost.IsColorFlyoutOpen || IsPinnedShapeBar)
             return;
         HideMarkupBar();
     }
 
-    private void HideMarkupBar()
+    private void HideMarkupBar(bool restoreShape = true)
     {
         _markupHideTimer.Stop();
         MarkupMiniBarHost.IsVisible = false;
         _markupBarAnnotation = null;
+        if (restoreShape && _vm?.PrimarySelection is { Model.IsShape: true } shape)
+            ShowMarkupBar(shape);
     }
 
     private bool PointerOverHost(Control host, Point positionInScroller)
@@ -1705,5 +2197,13 @@ public partial class DocumentView : UserControl
         var x = Math.Min(a.X, b.X);
         var y = Math.Min(a.Y, b.Y);
         return new Rect(x, y, Math.Max(8, Math.Abs(b.X - a.X)), Math.Max(8, Math.Abs(b.Y - a.Y)));
+    }
+
+    private static double PathLength(IReadOnlyList<Point> points)
+    {
+        double length = 0;
+        for (var i = 1; i < points.Count; i++)
+            length += Dist(points[i - 1], points[i]);
+        return length;
     }
 }
