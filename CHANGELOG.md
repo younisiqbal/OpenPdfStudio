@@ -2,6 +2,16 @@
 
 All notable changes to OpenPdfStudio are listed here.
 
+## [Unreleased]
+
+### Fixes
+
+- Edit Text: edited paragraphs no longer have words running together; layout now uses real glyph advances instead of ink widths
+- Edit Text: replacement text keeps the original size when the page scales its text (for example PDFs printed from a browser)
+- Edit Text: characters missing from a PDF's embedded font subset no longer vanish; the run switches to a bundled font and the status says so
+- Edit Text: clicking the last line of a paragraph edits the whole paragraph, including paragraphs with 1.5 line spacing
+- Edit Text: a one-line field (such as an email on an invoice) grows into free space on its line instead of wrapping over the next line, and a warning appears if new text overlaps other text
+
 ## [0.6.0] - 2026-12-08
 
 ### Convert and OCR
