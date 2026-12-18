@@ -25,6 +25,11 @@ public sealed partial class PdfDocumentSession
     private readonly Dictionary<string, EditFont> _editFonts = new();
     private readonly Dictionary<string, byte[]> _faceBytes = new();
     private readonly Dictionary<(nint Font, int Size), double> _spaceWidths = new();
+
+    // Unicode code points each re-loaded embedded font can draw. Embedded fonts are usually
+    // subsets, and PDFium happily encodes missing characters as invisible .notdef glyphs.
+    private readonly Dictionary<nint, HashSet<int>> _fontCoverage = new();
+    private readonly Dictionary<(nint Font, int Size), (char Glyph, double PairInk)> _advanceBrackets = new();
     private string[]? _pdfDeclaredFonts;
     private int _editFontId;
 
@@ -108,11 +113,17 @@ public sealed partial class PdfDocumentSession
             if (runs.Count == 0 || glyphs.Count == 0)
                 return new PdfTextEditStart(PdfTextProbeKind.Form, "This text can't be rewritten.", null, 0);
 
+            // A one-line paragraph's frame would end exactly at its last glyph, so any growth wraps onto
+            // (and over) whatever sits below. Let it grow right into the free space on its own line.
+            var frameRight = Math.Max(hit.Right, hit.Left + 4);
+            if (hit.Lines.Count == 1 && hit.Alignment is PdfFlowAlignment.Left or PdfFlowAlignment.Justify)
+                frameRight = Math.Max(frameRight, FreeLineRight(text.Page, map, hit.Bounds, chars, size.Width));
+
             var draft = new PdfTextDraft
             {
                 PageIndex = pageIndex,
                 EditMode = PdfTextEditMode.ParagraphRebuild,
-                Frame = new PdfTextFrame(hit.Left, Math.Max(hit.Right, hit.Left + 4), hit.FirstLineLeft,
+                Frame = new PdfTextFrame(hit.Left, frameRight, hit.FirstLineLeft,
                     hit.FirstBaseline, hit.LineSpacing, hit.Alignment),
                 Original = new PdfTextPlacement(visual, ink),
                 SourceBounds = sourceBounds,
@@ -122,7 +133,7 @@ public sealed partial class PdfDocumentSession
                 Runs = runs,
                 OriginalGlyphs = glyphs,
                 ColumnLeft = hit.Left - 8,
-                ColumnRight = hit.Right + 8,
+                ColumnRight = frameRight + 8,
                 PageWidth = size.Width,
                 PageHeight = size.Height
             };
@@ -243,7 +254,7 @@ public sealed partial class PdfDocumentSession
                 }
 
                 var afterInk = layout.Bounds.Inflate(1);
-                var warning = Warn(page, map, afterInk, draft.PageHeight);
+                var warning = Warn(page, map, afterInk, draft.PageHeight, afterBounds);
                 var message = JoinMessage("Text updated.", layout.Substitution, warning);
                 var revision = new PdfTextRevision(draft.PageIndex, draft.Original,
                     new PdfTextPlacement(layout.Spans, afterInk), shift, draft.ColumnLeft, draft.ColumnRight,
@@ -293,7 +304,10 @@ public sealed partial class PdfDocumentSession
     private PdfTextLayout LayoutRuns(PdfTextFrame frame, IReadOnlyList<PdfTextRun> runs)
     {
         var notes = new HashSet<string>(StringComparer.Ordinal);
-        return PdfTextReflow.Layout(runs, frame, (style, text) =>
+        // Pick each run's font against its whole text first, so a subset font that lacks a
+        // character swaps for the whole run instead of word by word (mixed faces in one line).
+        var resolvedRuns = runs.Select(r => r with { Style = Resolve(r.Style, r.Text, notes) }).ToList();
+        return PdfTextReflow.Layout(resolvedRuns, frame, (style, text) =>
         {
             var resolved = Resolve(style, text, notes);
             return new PdfTextReflow.Measure(WidthOf(resolved, text), resolved);
@@ -654,7 +668,8 @@ public sealed partial class PdfDocumentSession
         return new string(MemoryMarshal.Cast<ushort, char>(buffer.AsSpan(0, written - 1)));
     }
 
-    private string? Warn(FpdfPageT page, PageSpaceMap map, Rect ink, double pageHeight)
+    private string? Warn(FpdfPageT page, PageSpaceMap map, Rect ink, double pageHeight,
+        IReadOnlyList<Rect>? written = null)
     {
         if (ink.Top < -1 || ink.Bottom > pageHeight + 1)
             return "The new text runs off the page.";
@@ -663,14 +678,78 @@ public sealed partial class PdfDocumentSession
         for (var i = 0; i < count; i++)
         {
             var obj = fpdf_edit.FPDFPageGetObject(page, i);
-            if (obj is null || obj.__Instance == IntPtr.Zero || fpdf_edit.FPDFPageObjGetType(obj) != PageObjectImage)
+            if (obj is null || obj.__Instance == IntPtr.Zero)
                 continue;
-            var bounds = ViewBounds(map, obj);
-            if (bounds.Intersects(ink))
-                return "The new text overlaps a picture.";
+            var type = fpdf_edit.FPDFPageObjGetType(obj);
+            if (type == PageObjectImage)
+            {
+                if (ViewBounds(map, obj).Intersects(ink))
+                    return "The new text overlaps a picture.";
+            }
+            else if (type == PageObjectText && written is { Count: > 0 } && OverlapsOtherText(ViewBounds(map, obj), written))
+            {
+                // Commits never push content down, so a paragraph that grew an extra line lands on what follows.
+                return "The new text overlaps other text. Undo, then widen the frame or shorten the text.";
+            }
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// How far right a single line may grow: up to the next text on the same line, the right edge of a
+    /// box drawn around it (keeping its left padding), a rule to its right, or the page margin.
+    /// </summary>
+    private static double FreeLineRight(FpdfPageT page, PageSpaceMap map, Rect line,
+        IReadOnlyList<PdfFlowChar> chars, double pageWidth)
+    {
+        var limit = pageWidth - Math.Clamp(line.Left, 18, 72);
+        var bandTop = line.Top + line.Height * 0.2;
+        var bandBottom = line.Bottom - line.Height * 0.2;
+
+        foreach (var ch in chars)
+        {
+            if (ch.IsLineBreak || char.IsWhiteSpace(ch.Value) || ch.Box.Width <= 0)
+                continue;
+            if (ch.Box.Left >= line.Right + 0.5 && ch.Box.Top < bandBottom && ch.Box.Bottom > bandTop)
+                limit = Math.Min(limit, ch.Box.Left - 6);
+        }
+
+        var count = fpdf_edit.FPDFPageCountObjects(page);
+        for (var i = 0; i < count; i++)
+        {
+            var obj = fpdf_edit.FPDFPageGetObject(page, i);
+            if (obj is null || obj.__Instance == IntPtr.Zero || fpdf_edit.FPDFPageObjGetType(obj) != PageObjectPath)
+                continue;
+            var b = ViewBounds(map, obj);
+            if (b.Top >= bandBottom || b.Bottom <= bandTop)
+                continue;
+            if (b.Left <= line.Left && b.Right >= line.Right + 0.5 && b.Height >= line.Height * 0.8)
+                limit = Math.Min(limit, b.Right - Math.Max(2, line.Left - b.Left)); // enclosing box
+            else if (b.Left >= line.Right - 0.5)
+                limit = Math.Min(limit, b.Left - 4); // rule or box to the right
+        }
+
+        return Math.Max(limit, line.Right);
+    }
+
+    private static bool OverlapsOtherText(Rect other, IReadOnlyList<Rect> written)
+    {
+        if (other.Width <= 0 || other.Height <= 0)
+            return false;
+        foreach (var mine in written)
+        {
+            // The object we just wrote is in the page too: skip it.
+            if (Math.Abs(mine.X - other.X) < 0.05 && Math.Abs(mine.Y - other.Y) < 0.05
+                && Math.Abs(mine.Width - other.Width) < 0.05)
+                continue;
+            var overlap = mine.Intersect(other);
+            // Touching ascenders/descenders of neighbouring lines are fine; real overlap is a big share.
+            if (overlap.Width > 1 && overlap.Height > Math.Min(mine.Height, other.Height) * 0.35)
+                return true;
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -856,6 +935,115 @@ public sealed partial class PdfDocumentSession
         }
 
         return "";
+    }
+
+    /// <summary>
+    /// Code points a TrueType/OpenType font maps to a real glyph, from its Unicode cmap.
+    /// Null when the bytes are not sfnt or the cmap is too large to matter (unknown: trust PDFium).
+    /// An empty set means the font has no Unicode cmap, so nothing can be written with it.
+    /// </summary>
+    internal static HashSet<int>? ReadCmapCoverage(byte[] data)
+    {
+        if (data.Length < 12)
+            return null;
+        var scaler = (data[0] << 24) | (data[1] << 16) | (data[2] << 8) | data[3];
+        if (scaler is not (0x00010000 or 0x4F54544F or 0x74727565))
+            return null;
+        try
+        {
+            int U16(int o) => (data[o] << 8) | data[o + 1];
+            long U32(int o) => ((long)data[o] << 24) | ((long)data[o + 1] << 16) | ((long)data[o + 2] << 8) | data[o + 3];
+
+            var result = new HashSet<int>();
+            if (FindOpenTypeTable(data, 0x636D6170) is not { } cmap) // 'cmap'
+                return result;
+
+            int? fmt4 = null, fmt12 = null;
+            var count = U16(cmap + 2);
+            for (var i = 0; i < count; i++)
+            {
+                var rec = cmap + 4 + i * 8;
+                if (rec + 8 > data.Length)
+                    break;
+                var platform = U16(rec);
+                var encoding = U16(rec + 2);
+                var sub = cmap + (int)U32(rec + 4);
+                if (sub + 4 > data.Length)
+                    continue;
+                var unicode = platform == 0 || (platform == 3 && encoding is 1 or 10);
+                if (!unicode)
+                    continue;
+                var format = U16(sub);
+                if (format == 12)
+                    fmt12 ??= sub;
+                else if (format == 4)
+                    fmt4 ??= sub;
+            }
+
+            if (fmt12 is { } t12)
+            {
+                var groups = U32(t12 + 12);
+                for (var g = 0; g < groups; g++)
+                {
+                    var o = t12 + 16 + g * 12;
+                    if (o + 12 > data.Length)
+                        break;
+                    var start = U32(o);
+                    var end = U32(o + 4);
+                    var glyph = U32(o + 8);
+                    if (end < start || end - start > 0x10000 || result.Count > 200_000)
+                        return null;
+                    for (var cp = start; cp <= end; cp++)
+                    {
+                        if (glyph + (cp - start) != 0)
+                            result.Add((int)cp);
+                    }
+                }
+
+                return result;
+            }
+
+            if (fmt4 is { } t4)
+            {
+                var segX2 = U16(t4 + 6);
+                var ends = t4 + 14;
+                var starts = ends + segX2 + 2;
+                var deltas = starts + segX2;
+                var ranges = deltas + segX2;
+                for (var s = 0; s < segX2 / 2; s++)
+                {
+                    var end = U16(ends + s * 2);
+                    var start = U16(starts + s * 2);
+                    var delta = U16(deltas + s * 2);
+                    var rangeAt = ranges + s * 2;
+                    var range = U16(rangeAt);
+                    for (var cp = start; cp <= end && cp != 0xFFFF; cp++)
+                    {
+                        int glyph;
+                        if (range == 0)
+                            glyph = (cp + delta) & 0xFFFF;
+                        else
+                        {
+                            var at = rangeAt + range + (cp - start) * 2;
+                            if (at + 2 > data.Length)
+                                continue;
+                            glyph = U16(at);
+                            if (glyph != 0)
+                                glyph = (glyph + delta) & 0xFFFF;
+                        }
+
+                        if (glyph != 0)
+                            result.Add(cp);
+                    }
+                }
+            }
+
+            return result;
+        }
+        catch (IndexOutOfRangeException)
+        {
+            return null;
+        }
     }
 
     private static int OpenTypeWeight(byte[] data)
@@ -1063,9 +1251,28 @@ public sealed partial class PdfDocumentSession
         var key = source is null
             ? GetLiberation(style.Kind, style.Bold, style.Italic).Key
             : Register(source, style);
-        return new PdfTextStyle(display, ch.Style.FontSize, bold, italic,
+        return new PdfTextStyle(display, EffectiveFontSize(source, ch.Style.FontSize), bold, italic,
             Underline: false, Strikethrough: false, ch.Style.Color,
             source?.FillStroke ?? ch.Style.Color, source?.Alpha ?? 255, ch.Style.Kind, key, source?.RenderMode ?? 0);
+    }
+
+    /// <summary>
+    /// PDFium reports the Tf size, ignoring the text matrix and CTM. Chrome/Skia PDFs draw
+    /// "12 Tf" inside a 0.75 scale (really 9pt), and many PDFs use "1 Tf" with a 12x matrix.
+    /// Replacement text is written with an unscaled matrix, so it needs the drawn size.
+    /// </summary>
+    private static double EffectiveFontSize(TextObj? source, double size)
+    {
+        if (source is null)
+            return size;
+        var m = new FS_MATRIX_();
+        if (fpdf_edit.FPDFPageObjGetMatrix(source.Obj, m) == 0)
+            return size;
+        var scale = Math.Sqrt(m.C * m.C + m.D * m.D);
+        if (double.IsNaN(scale) || scale < 0.01 || Math.Abs(scale - 1) < 0.005)
+            return size;
+        var effective = size * scale;
+        return effective is >= 1 and <= 1000 ? Math.Round(effective * 10) / 10 : size;
     }
 
     private string Register(TextObj source, PdfFlowRunStyle style)
@@ -1077,7 +1284,11 @@ public sealed partial class PdfDocumentSession
         var data = handle is null || !embedded ? [] : FontBytes(handle);
         FpdfFontT? font = null;
         if (data.Length > 0)
+        {
             font = LoadBytes(data);
+            if (font is not null && font.__Instance != IntPtr.Zero && ReadCmapCoverage(data) is { } coverage)
+                _fontCoverage[font.__Instance] = coverage;
+        }
         if ((font is null || font.__Instance == IntPtr.Zero) && family is not null)
             font = LoadStandard(FaceName(family, style.Bold, style.Italic));
         if (font is null || font.__Instance == IntPtr.Zero)
@@ -1128,6 +1339,8 @@ public sealed partial class PdfDocumentSession
         }
 
         var fallback = GetLiberation(style.Kind, style.Bold, style.Italic);
+        if (!string.Equals(fallback.Name, style.FontName, StringComparison.OrdinalIgnoreCase))
+            notes.Add($"{fallback.Name} for {style.FontName}");
         return style with { FontKey = fallback.Key, FontName = fallback.Name };
     }
 
@@ -1219,6 +1432,20 @@ public sealed partial class PdfDocumentSession
 
     private bool CanEncode(FpdfFontT font, double size, string text)
     {
+        if (_fontCoverage.TryGetValue(font.__Instance, out var coverage))
+        {
+            for (var i = 0; i < text.Length; i++)
+            {
+                int cp = text[i];
+                if (char.IsHighSurrogate(text[i]) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]))
+                    cp = char.ConvertToUtf32(text[i], text[++i]);
+                if (cp < 0x20 && cp != '\t')
+                    continue;
+                if (!coverage.Contains(cp))
+                    return false;
+            }
+        }
+
         var obj = fpdf_edit.FPDFPageObjCreateTextObj(_document, font, (float)size);
         if (obj is null || obj.__Instance == IntPtr.Zero)
             return false;
@@ -1237,6 +1464,12 @@ public sealed partial class PdfDocumentSession
         if (text.Length == 0)
             return 0;
 
+        // Layout needs advance widths: PDFium draws each span at its own origin with real advances.
+        // Ink boxes drop side bearings, which packs words (and per-letter caret boxes) too tightly.
+        var advance = AdvanceWidth(font, size, text);
+        if (advance > 0.01)
+            return advance;
+
         var end = text.Length;
         while (end > 0 && text[end - 1] == ' ')
             end--;
@@ -1252,6 +1485,40 @@ public sealed partial class PdfDocumentSession
         if (end < text.Length)
             width += SpaceWidth(font, size) * (text.Length - end);
         return width;
+    }
+
+    /// <summary>
+    /// Advance width of <paramref name="text"/>: ink of "n{text}n" minus ink of "nn". The bracket
+    /// glyphs' fixed side bearings cancel out, leaving the text's own advances (spaces included).
+    /// Returns 0 when no bracket glyph is drawable in this font.
+    /// </summary>
+    private double AdvanceWidth(FpdfFontT font, double size, string text)
+    {
+        var key = (font.__Instance, (int)Math.Round(size * 10));
+        if (!_advanceBrackets.TryGetValue(key, out var bracket))
+        {
+            bracket = (' ', 0);
+            foreach (var candidate in "nHIo")
+            {
+                var s = candidate.ToString();
+                if (!CanEncode(font, size, s))
+                    continue;
+                var pair = InkWidth(font, size, s + s);
+                if (pair > InkWidth(font, size, s) + 0.01)
+                {
+                    bracket = (candidate, pair);
+                    break;
+                }
+            }
+
+            _advanceBrackets[key] = bracket;
+        }
+
+        if (bracket.Glyph == ' ')
+            return 0;
+        var b = bracket.Glyph.ToString();
+        var width = InkWidth(font, size, b + text + b) - bracket.PairInk;
+        return width > 0 ? width : 0;
     }
 
     private double SpaceWidth(FpdfFontT font, double size)

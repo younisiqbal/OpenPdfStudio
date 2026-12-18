@@ -287,7 +287,10 @@ public static class PdfFlowLayout
 
         var size = Math.Max(last.FontSize, next.FontSize);
         var step = next.Baseline - last.Baseline;
-        if (step <= 0 || step > size * 1.25)
+        // Stacked short lines (invoices, addresses) stay separate at loose spacing, but a wrapped
+        // prose line may continue at 1.5 line spacing, as in Continues.
+        var prose = IsWrappedProse(last, size);
+        if (step <= 0 || step > size * (prose ? 1.6 : 1.25))
             return false;
 
         var ratio = Math.Max(last.FontSize, next.FontSize) / Math.Max(Math.Min(last.FontSize, next.FontSize), 0.1);
@@ -306,11 +309,23 @@ public static class PdfFlowLayout
         if (last.Right < right - size * 4)
             return false;
 
-        // Contact-style stacks: a clearly shorter next line is a new paragraph.
-        if (next.Right < last.Right - size * 2)
+        // Contact-style stacks: a clearly shorter next line is a new paragraph, unless the
+        // previous line is a wrapped prose line (the short last line of a normal paragraph).
+        if (next.Right < last.Right - size * 2 && !prose)
             return false;
 
         return true;
+    }
+
+    /// <summary>A long, many-word line that breaks mid-sentence: the next line continues it.</summary>
+    private static bool IsWrappedProse(Line line, double size)
+    {
+        if (line.Right - line.Left < size * 25)
+            return false;
+        var text = new string(line.Chars.Select(c => c.Value).ToArray()).Trim();
+        if (text.Length == 0 || ".:;!?".Contains(text[^1]))
+            return false;
+        return text.Count(c => c == ' ') >= 5;
     }
 
     private static bool StartsWithBullet(string text)

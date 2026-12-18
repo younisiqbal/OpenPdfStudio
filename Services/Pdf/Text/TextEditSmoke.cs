@@ -73,8 +73,21 @@ internal static class TextEditSmoke
         else
             edited = original + " Z";
 
+        Console.WriteLine($"Text: '{Clip(original)}' font='{runs[0].Style.FontName}' size={runs[0].Style.FontSize:0.#}");
+        var cropRect = draft.Original.Ink.Inflate(20);
+        SaveBgraPng(Path.Combine(Path.GetTempPath(), "textedit-smoke-before.png"),
+            await session.RenderRegionAsync(draft.PageIndex, cropRect, 3));
+
         runs[0] = new PdfTextRun(edited, runs[0].Style);
         var commit = await session.CommitTextAsync(draft, runs);
+        if (commit.Revision is { } shotRev)
+        {
+            var afterPng = Path.Combine(Path.GetTempPath(), "textedit-smoke-after.png");
+            SaveBgraPng(afterPng,
+                await session.RenderRegionAsync(draft.PageIndex, cropRect.Union(shotRev.After.Ink.Inflate(20)), 3));
+            Console.WriteLine("Crops: textedit-smoke-before.png / textedit-smoke-after.png in " + Path.GetTempPath());
+        }
+
         if (!commit.Ok || commit.Revision is null)
         {
             Console.Error.WriteLine("FAIL: commit: " + commit.Message);
@@ -106,7 +119,8 @@ internal static class TextEditSmoke
         }
         else if (!pageText.Contains('Z', StringComparison.Ordinal))
         {
-            Console.Error.WriteLine("FAIL: committed 'Z' not found in page text.");
+            Console.Error.WriteLine("FAIL: committed 'Z' not found in page text. Page text starts: "
+                + pageText[..Math.Min(pageText.Length, 400)].Replace('\n', '|').Replace('\r', ' '));
             return 8;
         }
 
@@ -181,6 +195,16 @@ internal static class TextEditSmoke
                     Console.WriteLine("WARN: LIVE not visible in text extract.");
                 else
                     Console.WriteLine("Insert append OK; page text retained.");
+            }
+        }
+
+        if (draft.EditMode == PdfTextEditMode.ParagraphRebuild)
+        {
+            var failures = await RunParagraphSuiteAsync(source);
+            if (failures > 0)
+            {
+                Console.Error.WriteLine($"FAIL: {failures} paragraph case(s) failed.");
+                return 12;
             }
         }
 
@@ -320,7 +344,150 @@ internal static class TextEditSmoke
         return 0;
     }
 
-    private static async Task<PdfTextDraft?> FindEditableAsync(PdfDocumentSession session)
+    /// <summary>
+    /// Paragraph-mode cases, each on a fresh copy: replace / delete a word, grow (rewrap), shrink,
+    /// a second edit on the same paragraph, then save, reopen, and look for the edit.
+    /// Returns the number of failed cases.
+    /// </summary>
+    private static async Task<int> RunParagraphSuiteAsync(string source)
+    {
+        const string marker = "Quokka";
+        var cases = new (string Name, Func<string, string> Edit)[]
+        {
+            ("replace-word", t => ReplaceMiddleWord(t, marker)),
+            ("delete-word", t => ReplaceMiddleWord(t, null) + " " + marker),
+            ("grow-rewrap", t => t + " " + marker + " adds several more words here so that the paragraph must wrap onto another line"),
+            ("shrink", t => string.Join(' ', t.Split(' ', StringSplitOptions.RemoveEmptyEntries).Take(3)) + " " + marker),
+        };
+
+        var failures = 0;
+        foreach (var (name, edit) in cases)
+        {
+            var path = Path.Combine(Path.GetTempPath(), $"openpdfstudio-textedit-{name}.pdf");
+            File.Copy(source, path, overwrite: true);
+            using var session = await PdfDocumentSession.OpenAsync(path, null);
+            var (draft, point) = await FindEditableAtAsync(session);
+            if (draft is not { EditMode: PdfTextEditMode.ParagraphRebuild, Runs.Count: > 0 })
+            {
+                Console.WriteLine($"  [{name}] SKIP: no paragraph draft.");
+                continue;
+            }
+
+            var (problems, rev) = await CommitAndCheckAsync(session, draft, edit, marker);
+            if (problems.Count == 0 && rev is not null && name == "replace-word")
+            {
+                // Edit the already-edited paragraph again: Begin must find the rewritten text.
+                // Click inside the new text (it may be shorter than the old one).
+                point = new Point(rev.After.Ink.Left + 3, rev.After.Ink.Top + Math.Min(rev.After.Ink.Height / 2, 6));
+                var again = await session.BeginTextEditAsync(draft.PageIndex, point);
+                if (again.Draft is not { EditMode: PdfTextEditMode.ParagraphRebuild } second)
+                    problems.Add("second begin missed the rewritten paragraph");
+                else if (!string.Concat(second.Runs.Select(r => r.Text)).Contains(marker, StringComparison.Ordinal))
+                    problems.Add($"second begin did not pick up the first edit: got '{Clip(string.Concat(second.Runs.Select(r => r.Text)))}' "
+                                 + $"ink={second.Original.Ink} (first ink={draft.Original.Ink}, click={point})");
+                else
+                    problems.AddRange((await CommitAndCheckAsync(session, second, t => t + " Wombat", "Wombat")).Problems);
+
+                if (problems.Count == 0)
+                {
+                    var saved = Path.Combine(Path.GetTempPath(), "openpdfstudio-textedit-saved.pdf");
+                    await session.SaveCopyAsync(saved);
+                    using var reopened = await PdfDocumentSession.OpenAsync(saved, null);
+                    var text = await reopened.GetPageTextAsync(draft.PageIndex);
+                    if (!text.Contains(marker, StringComparison.Ordinal) || !text.Contains("Wombat", StringComparison.Ordinal))
+                        problems.Add("edit missing after save + reopen");
+                }
+            }
+
+            if (problems.Count == 0)
+                Console.WriteLine($"  [{name}] OK");
+            else
+            {
+                failures++;
+                foreach (var p in problems)
+                    Console.Error.WriteLine($"  [{name}] FAIL: {p}");
+            }
+        }
+
+        return failures;
+    }
+
+    private static async Task<(System.Collections.Generic.List<string> Problems, PdfTextRevision? Revision)> CommitAndCheckAsync(
+        PdfDocumentSession session, PdfTextDraft draft, Func<string, string> edit, string expect)
+    {
+        var problems = new System.Collections.Generic.List<string>();
+        var original = draft.Runs[0].Text;
+        var edited = edit(original);
+        var runs = draft.Runs.ToList();
+        runs[0] = new PdfTextRun(edited, runs[0].Style);
+        var lettersBefore = (await session.GetPageTextAsync(draft.PageIndex)).Count(char.IsLetterOrDigit);
+
+        var commit = await session.CommitTextAsync(draft, runs);
+        if (!commit.Ok || commit.Revision is not { } rev)
+        {
+            problems.Add("commit refused: " + commit.Message);
+            return (problems, null);
+        }
+
+        if (commit.Message.Contains("overlaps", StringComparison.Ordinal))
+            Console.WriteLine("    note: " + commit.Message);
+
+        var pageText = await session.GetPageTextAsync(draft.PageIndex);
+        if (!pageText.Contains(expect, StringComparison.Ordinal))
+            problems.Add($"'{expect}' not in page text");
+
+        // Other page text survives: letters change only by what the edit added or removed.
+        var expected = lettersBefore + edited.Count(char.IsLetterOrDigit) - original.Count(char.IsLetterOrDigit);
+        var lettersAfter = pageText.Count(char.IsLetterOrDigit);
+        if (Math.Abs(lettersAfter - expected) > 4)
+            problems.Add($"page letters {lettersAfter}, expected about {expected}");
+
+        // Written words must not run into each other on a line (ink vs advance width bug).
+        var written = rev.AfterBounds;
+        for (var i = 1; i < written.Count; i++)
+        {
+            var a = written[i - 1];
+            var b = written[i];
+            if (Math.Abs(a.Bottom - b.Bottom) < 1.5 && b.Left > a.Left && a.Right > b.Left + 0.6)
+            {
+                problems.Add($"words overlap on a line at x={b.Left:0.#} (prev right {a.Right:0.#})");
+                break;
+            }
+        }
+
+        // New text is drawn at the original size (text matrix / CTM scale applied).
+        var oldHeight = Median(draft.SourceBounds.Select(r => r.Height / Math.Max(1, LinesIn(r, draft))));
+        var newHeight = Median(written.Select(r => r.Height));
+        if (oldHeight > 0 && newHeight > 0 && (newHeight / oldHeight is < 0.7 or > 1.35))
+            problems.Add($"text height {newHeight:0.#} vs original {oldHeight:0.#}");
+
+        return (problems, rev);
+    }
+
+    // Source bounds can cover several lines (one text object per paragraph); estimate per line.
+    private static int LinesIn(Rect r, PdfTextDraft draft) =>
+        (int)Math.Max(1, Math.Round(r.Height / Math.Max(draft.Frame.LineSpacing, 1)));
+
+    private static double Median(System.Collections.Generic.IEnumerable<double> values)
+    {
+        var sorted = values.Where(v => v > 0).OrderBy(v => v).ToList();
+        return sorted.Count == 0 ? 0 : sorted[sorted.Count / 2];
+    }
+
+    private static string ReplaceMiddleWord(string text, string? with)
+    {
+        var words = text.Split(' ').ToList();
+        var mid = words.Count / 2;
+        if (with is null)
+            words.RemoveAt(mid);
+        else
+            words[mid] = with;
+        return string.Join(' ', words);
+    }
+
+    private static string Clip(string s) => s.Length <= 80 ? s : s[..77] + "...";
+
+    private static async Task<(PdfTextDraft? Draft, Point Point)> FindEditableAtAsync(PdfDocumentSession session)
     {
         foreach (var point in new[]
                  {
@@ -331,18 +498,22 @@ internal static class TextEditSmoke
         {
             var start = await session.BeginTextEditAsync(0, point);
             if (start.Kind == PdfTextProbeKind.Ready && start.Draft is not null)
-                return start.Draft;
+                return (start.Draft, point);
         }
 
         for (var y = 80.0; y < 500; y += 20)
         {
-            var start = await session.BeginTextEditAsync(0, new Point(120, y));
+            var point = new Point(120, y);
+            var start = await session.BeginTextEditAsync(0, point);
             if (start.Kind == PdfTextProbeKind.Ready && start.Draft is not null)
-                return start.Draft;
+                return (start.Draft, point);
         }
 
-        return null;
+        return (null, default);
     }
+
+    private static async Task<PdfTextDraft?> FindEditableAsync(PdfDocumentSession session) =>
+        (await FindEditableAtAsync(session)).Draft;
 
     private static bool AlmostSame(Rect a, Rect b) =>
         Math.Abs(a.X - b.X) < 1 && Math.Abs(a.Y - b.Y) < 1
